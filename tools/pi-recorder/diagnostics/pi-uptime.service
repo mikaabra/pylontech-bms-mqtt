@@ -1,0 +1,21 @@
+[Unit]
+Description=Independent recorder Pi uptime and restart telemetry
+Wants=network-online.target pi-boot-evidence.service
+After=network-online.target pi-boot-evidence.service
+StartLimitIntervalSec=0
+
+[Service]
+DynamicUser=yes
+LoadCredential=broker.json:/etc/bms-recorder/broker.json
+ExecStart=/usr/bin/python3 -IB /opt/bms-recorder/pi_uptime.py
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
