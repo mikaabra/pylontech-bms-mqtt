@@ -20,6 +20,7 @@ public:
         , device_status_topic_(device_status_topic)
         , availability_((std::string(mqtt_prefix) + "/status").c_str())
         , batteries_(num_batteries)
+        , pending_alarm_frames_(num_batteries)
         , hyst_cell_voltages_(16 * num_batteries)
         , hyst_batt_temps_(6 * num_batteries)
         , hyst_batt_cell_min_(num_batteries)
@@ -238,6 +239,7 @@ public:
             while (uart_->available() && bytes_read < MAX_BYTES_PER_TICK) {
                 if (response_buf_.length() >= MAX_BUFFER_SIZE) {
                     int batt = alarm_batt_;
+                    capture_alarm_(batt, "overflow");
                     ESP_LOGW("rs485", "Batt %d alarm buffer overflow, draining UART", batt);
                     handle_alarm_failure(batt);
                     response_buf_.clear();
@@ -268,14 +270,17 @@ public:
 
                     std::string error = rs485_validate_response(response, pylontech_addr_);
                     if (!error.empty()) {
+                        capture_alarm_(batt, "envelope");
                         ESP_LOGW("rs485", "Batt %d alarm poll failed: %s", batt, error.c_str());
                         handle_alarm_failure(batt);
                     } else {
                         std::string data = response.substr(13, response.length() - 13 - 5);
                         if (data.length() < 40) {
+                            capture_alarm_(batt, "layout");
                             ESP_LOGW("rs485", "Batt %d alarm response too short: %d bytes data", batt, (int)data.length());
                             handle_alarm_failure(batt);
                         } else if (parse_alarm_data(batt, data)) {
+                            capture_alarm_(batt, "ok");
                             // has_alarm marks VALID data present: set only on
                             // a fully parsed response. A parse failure below
                             // (gateway feedback P2) preserves the previous
@@ -293,7 +298,8 @@ public:
                                 }
                             }
                         } else {
-                            ESP_LOGW("rs485", "Batt %d alarm hex parse failure", batt);
+                            capture_alarm_(batt, "layout");
+                            ESP_LOGW("rs485", "Batt %d alarm INFO layout or hex failure", batt);
                             handle_alarm_failure(batt);
                         }
                     }
@@ -312,6 +318,7 @@ public:
 
             if (now - tx_time_ > 1500) {
                 int batt = alarm_batt_;
+                capture_alarm_(batt, "timeout");
                 ESP_LOGW("rs485", "Batt %d alarm timeout", batt);
                 handle_alarm_failure(batt);
                 alarm_batt_++;
@@ -573,6 +580,16 @@ public:
             bc_mark(BC_PUB_STACK);
             publish_stack_values_(stack_cell_min, stack_cell_max, stack_voltage, stack_current,
                                  stack_temp_min, stack_temp_max);
+        }
+
+        // Best-effort wire diagnostics go last, outside the has_alarm
+        // gate. A refused enqueue retries until the next sample replaces it.
+        for (int bb = 0; bb < num_batteries_ && pass_open_; ++bb) {
+            const int batt = (bb + b0) % num_batteries_;
+            auto& frame = pending_alarm_frames_[batt];
+            if (frame.empty()) continue;
+            snprintf(topic, sizeof(topic), "%s/battery%d/alarm_frame", mqtt_prefix_.c_str(), batt);
+            if (publish_raw(topic, frame.c_str())) frame.clear();
         }
 
         last_pass_ms_ = millis() - pass_start_ms_;
@@ -906,6 +923,25 @@ private:
     bool has_any_alarm_ = false;
 
     std::vector<BatteryData> batteries_;
+    std::vector<std::string> pending_alarm_frames_;
+
+    // Preserve bytes as received (including leading noise, checksum and CR).
+    // No network I/O on the UART path. A normal 16S/6T reply is 100 bytes.
+    void capture_alarm_(int batt, const char* result) {
+        constexpr size_t max_bytes = 192;
+        constexpr char hex[] = "0123456789ABCDEF";
+        auto& frame = pending_alarm_frames_[batt];
+        frame = result;
+        frame += " ";
+        const size_t n = response_buf_.size() < max_bytes ? response_buf_.size() : max_bytes;
+        frame.reserve(frame.size() + n * 2 + 3);
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t c = static_cast<uint8_t>(response_buf_[i]);
+            frame += hex[c >> 4];
+            frame += hex[c & 15];
+        }
+        if (n < response_buf_.size()) frame += "...";
+    }
 
     int stack_balancing_count_ = 0;
     std::string stack_balancing_cells_;

@@ -181,7 +181,54 @@ static void test_garbage_analog_goes_stale() {
     reset_capture();
 }
 
+static void test_alarm_wire_diagnostics() {
+    TH th;
+    reset_capture();
+    auto expect = [](const char* verdict, const std::string& raw) {
+        std::string expected = std::string(verdict) + " ";
+        for (unsigned char c : raw) {
+            char hex[3];
+            snprintf(hex, sizeof hex, "%02X", c);
+            expected += hex;
+        }
+        check(seen_topic_payload("battery0/alarm_frame", expected.c_str()), verdict);
+    };
+    const auto invalid = response_frame(std::string(ALARM_FULL).substr(0, 66));
+    run_analog_cycle(th, response_frame(ANALOG_FULL), 40000);
+    run_alarm_cycle(th, invalid, 40000);
+    th.h.publish_data();
+    expect("layout", invalid);
+    check(!seen_topic_payload("battery0/alarm_info", ALARM_FULL), "no valid INFO from rejected frame");
+    reset_capture();
+    const auto valid = response_frame(ALARM_FULL);
+    run_analog_cycle(th, response_frame(ANALOG_FULL), 80000);
+    run_alarm_cycle(th, valid, 80000);
+    g_pub_accept = false;
+    th.h.publish_data();
+    g_pub_accept = true;
+    th.h.publish_data();
+    expect("ok", valid);
+    reset_capture();
+    th.h.publish_data();
+    check(!seen_topic_payload_contains("battery0/alarm_frame", "ok"), "one send per sample");
+    std::string bad = valid;
+    bad[15] = '\0';
+    run_analog_cycle(th, response_frame(ANALOG_FULL), 120000);
+    run_alarm_cycle(th, bad, 120000);
+    th.h.publish_data();
+    expect("envelope", bad);
+    reset_capture();
+    run_analog_cycle(th, response_frame(ANALOG_FULL), 160000);
+    run_alarm_cycle(th, "abc", 160000);
+    g_ms += 1600;
+    th.h.tick();
+    th.h.publish_data();
+    expect("timeout", "abc");
+    reset_capture();
+}
+
 int main() {
+    test_alarm_wire_diagnostics();
     test_bad_alarm_frame_preserves_totals();
     test_garbage_analog_goes_stale();
     if (failures == 0)
