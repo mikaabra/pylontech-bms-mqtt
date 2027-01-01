@@ -4,3 +4,5 @@ rendered/
 *.gz
 broker.json
 __pycache__/
+*.startup-*
+*.torn-*

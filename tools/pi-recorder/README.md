@@ -16,6 +16,18 @@ The timestamp describes receipt of a chunk. Seconds and fractions come from one 
 
 The health log keeps UTC ISO timestamps, topic and value. The monitor ignores retained MQTT replays. A quiet broker can take a full telemetry cycle to populate the log. See `TOPICS` for the subscribed measurements. The monitor publishes only under `bms-link-recorder/`.
 
+## Cold starts and interrupted appends
+
+The listener reads immediately, even when the Pi has no usable wall clock. Both processes keep their watchdogs and the live MQTT health path running. Until systemd-timesyncd creates `/run/systemd/timesync/synchronized`, each writer stores observations in a private `<log>.startup-*` file beside its log. An empty or quiet main log is expected during this interval. Use the heartbeat to check capture progress.
+
+On first sync, the writer computes each staged receipt time as the UTC anchor minus the monotonic interval since receipt. A `backfilled` marker gives the correction applied to the first record. The original serial data, chunk boundaries and elapsed times are preserved. The writer syncs the destination before removing the staging file. Clock markers in the health log use the local topic `bms-link-recorder/clock` and do not generate MQTT traffic.
+
+If synchronization is still missing after 90 seconds, 4,096 records or 2 MiB (checked after each record), the writer releases the staged rows with an `unsynced` marker and continues logging provisional times. Treat those wall times as unverified until a `clock-sync` marker arrives. For a capture, use the marker's UTC plus the difference between row and marker elapsed seconds within that run. Preserve file order. A `clock-step` marks a change of at least 0.5 seconds in wall time relative to the monotonic clock. A later sync or clock step never rewrites earlier rows. Only the listener's `start` marker resets frame assembly.
+
+On opening either file, the writer takes a nonblocking exclusive lock and checks for a final newline. It saves any unterminated suffix, including zero padding, verbatim in a private `<log>.torn-*` file. It syncs the saved file and directory before removing that suffix from the open log. It leaves complete rows and historical interior damage alone. The regular sync interval is ten seconds. An abrupt shutdown can still lose buffered data.
+
+Keep any surviving sidecars with the incident records. They are outside logrotate. Startup files contain JSON lines of raw wall nanoseconds, monotonic nanoseconds, then capture hex or MQTT topic and payload. A crash during replay can leave a partly duplicated staging file. Compare it with the destination before any manual recovery. Do not mix monotonic epochs across boots. Neither process automatically injects old fragments into a new session.
+
 ## Interpreting health
 
 Check retained `status` first. The monitor sets a last will of `offline`. When online it reports `health` on change and once a minute. Check the heartbeat age independently if the broker itself has restarted. No HA automation or phone notification is installed.

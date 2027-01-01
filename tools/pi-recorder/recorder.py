@@ -1,5 +1,7 @@
 """Receive-only Link recording and health logging. No battery commands."""
 import argparse
+import fcntl
+import tempfile
 from datetime import datetime, timezone
 import json
 import os
@@ -38,6 +40,59 @@ def watchdog():
             sock.sendto(b"WATCHDOG=1", address.replace("@", "\0", 1) if address.startswith("@") else address)
 
 
+def durable(file):
+    file.flush()
+    os.fsync(file.fileno())
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sidecar(path, kind):
+    fd, name = tempfile.mkstemp(prefix=path.name + "." + kind + "-", dir=path.parent)
+    return os.fdopen(fd, "w+b"), Path(name)
+
+
+def isolate_tail(file, path):
+    """Only a newline commits a record. Save every byte before trimming a torn suffix."""
+    fd = file.fileno()
+    size = end = os.fstat(fd).st_size
+    while end:
+        start = max(0, end - 65536)
+        block = os.pread(fd, end - start, start)
+        if len(block) != end - start:
+            raise OSError("log changed during tail check")
+        newline = block.rfind(b"\n")
+        if newline >= 0:
+            end = start + newline + 1
+            break
+        end = start
+    if end == size:
+        return
+    saved, name = sidecar(path, "torn")
+    with saved:
+        pos = end
+        while pos < size:
+            block = os.pread(fd, min(65536, size - pos), pos)
+            if not block:
+                raise OSError("short read saving incomplete record")
+            saved.write(block)
+            pos += len(block)
+        durable(saved)
+    sync_directory(path.parent)
+    if os.fstat(fd).st_size != size:
+        raise OSError("log grew during tail recovery")
+    os.ftruncate(fd, end)
+    file.seek(0, os.SEEK_END)
+    os.fsync(fd)
+    print(f"saved {size-end} trailing bytes in {name}", file=sys.stderr)
+
+
 class Log:
     """Follow rename/create rotation. Keep the old descriptor until replacement exists."""
     def __init__(self, path):
@@ -62,8 +117,15 @@ class Log:
             self.missing_since = None
             if self.identity == (st.st_dev, st.st_ino):
                 return False
-        new = self.path.open("a", encoding="ascii", buffering=1, errors="backslashreplace")
-        st = os.fstat(new.fileno())
+        new = open(self.path, "a+", encoding="ascii", buffering=1, errors="backslashreplace",
+                   opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o640))
+        try:
+            fcntl.flock(new, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            isolate_tail(new, self.path)
+            st = os.fstat(new.fileno())
+        except BaseException:
+            new.close()
+            raise
         old, self.file = self.file, new
         self.identity = st.st_dev, st.st_ino
         if old:
@@ -82,7 +144,7 @@ class Capture(Log):
         super().__init__(path)
 
     def follow(self):
-        if self.refresh():
+        if self.refresh() and self.reason != "start":
             self.reason = "rotation"
 
     def record(self, data, wall_ns, mono_ns):
@@ -93,6 +155,111 @@ class Capture(Log):
             self.file.write(f"=== fine-time listener {reason} {day} {tod} UTC elapsed={elapsed:.3f} ===\n")
             self.day, self.reason = day, None
         self.file.write(f"{tod} {elapsed:9.3f} {len(data):4d} {data.hex()}\n")
+
+
+SYNCED = Path("/run/systemd/timesync/synchronized")
+SECOND = 1_000_000_000
+
+
+class Timeline:
+    """Stage early observations until systemd-timesyncd has a UTC anchor."""
+    MAX_ROWS = 4096
+    MAX_BYTES = 2 * 1024**2
+    WAIT = 90 * SECOND
+
+    def __init__(self, log):
+        self.log = log
+        self.start = time.monotonic_ns()
+        self.pending = None
+        self.rows = 0
+        self.provisional = False
+        self.anchor = None
+        self.offset = None
+        self.next_sync = self.start + 10 * SECOND
+        self.synced = SYNCED.exists()
+
+    def record(self, wall, mono, *fields):
+        if not self.synced and not self.provisional:
+            if self.pending is None:
+                self.pending, self.name = sidecar(self.log.path, "startup")
+                print(f"waiting for UTC, staging in {self.name}", flush=True)
+            self.pending.write(json.dumps([wall, mono, *fields]).encode("ascii") + b"\n")
+            self.pending.flush()
+            self.rows += 1
+            if self.rows >= self.MAX_ROWS or self.pending.tell() >= self.MAX_BYTES:
+                self.tick()
+            return
+        self.emit(wall, mono, fields)
+
+    def emit(self, wall, mono, fields):
+        # A queued MQTT observation may also predate the first good UTC sample.
+        if self.anchor and mono <= self.anchor[0]:
+            wall = mono + self.anchor[1]
+        offset = wall - mono
+        if self.offset is not None and abs(offset - self.offset) >= SECOND // 2:
+            self.mark("clock-step", wall, mono, offset - self.offset)
+        self.offset = offset
+        if isinstance(self.log, Capture):
+            self.log.record(bytes.fromhex(fields[0]), wall, mono)
+        else:
+            append_health(self.log, wall, *fields)
+
+    def mark(self, reason, wall, mono, delta=0):
+        day, tod = stamp(wall)
+        detail = f"monotonic_ns={mono} delta_ns={delta:+d}"
+        if isinstance(self.log, Capture):
+            elapsed = (mono - self.log.start) / SECOND
+            self.log.file.write(f"=== fine-time listener {reason} {day} {tod} UTC "
+                                f"elapsed={elapsed:.3f} {detail} ===\n")
+        else:
+            append_health(self.log, wall, PREFIX + "/clock", f"{reason} {detail}")
+
+    def tick(self):
+        if isinstance(self.log, Capture):
+            self.log.follow()
+        else:
+            self.log.refresh()
+        # Sample *after* observing the flag. The clock may just have jumped.
+        ready = self.synced or SYNCED.exists()
+        now = time.monotonic_ns()
+        expired = self.pending and (now - self.start >= self.WAIT or
+                                    self.rows >= self.MAX_ROWS or
+                                    self.pending.tell() >= self.MAX_BYTES)
+        if not self.synced and (ready or expired):
+            wall = time.time_ns()
+            if ready:
+                self.anchor = now, wall - now
+            self.synced, self.provisional = ready, not ready
+            if self.pending:
+                self.pending.seek(0)
+                for i, line in enumerate(self.pending):
+                    raw, mono, *fields = json.loads(line)
+                    if i == 0:
+                        first = mono + self.anchor[1] if ready else raw
+                        self.mark("backfilled" if ready else "unsynced", first, mono, first - raw)
+                    self.emit(raw, mono, fields)
+                # Retain the staging file on any replay or sync error.
+                durable(self.log.file)
+                sync_directory(self.log.path.parent)
+                self.pending.close()
+                self.pending = None
+                self.name.unlink()
+            if ready:
+                delta = wall - now - self.offset if self.offset is not None else 0
+                self.mark("clock-sync", wall, now, delta)
+                self.offset = wall - now
+        if now >= self.next_sync:
+            durable(self.pending or self.log.file)
+            if self.pending:
+                sync_directory(self.log.path.parent)
+            self.next_sync = now + 10 * SECOND
+
+    def close(self):
+        try:
+            if self.pending:
+                self.pending.close()
+        finally:
+            self.log.close()
 
 
 def snapshot(directory, state, last, count):
@@ -117,7 +284,7 @@ def capture(path, device, run=RUN):
             snapshot(run, "serial_error", last, count)
             raise serial.SerialException("serial open failed")
         start = time.monotonic_ns()
-        log = Capture(path, start)
+        log = Timeline(Capture(path, start))
         while True:
             try:
                 n = port.in_waiting
@@ -127,11 +294,11 @@ def capture(path, device, run=RUN):
                 raise serial.SerialException("serial receive failed")
             now = time.monotonic_ns()
             if data:
-                log.record(data, time.time_ns(), now)
+                log.record(time.time_ns(), now, data.hex())
                 last = now / 1e9
                 count += len(data)
             if now >= due:
-                log.follow()
+                log.tick()
                 snapshot(run, "running", last, count)
                 watchdog()
                 due = now + 1_000_000_000
@@ -169,7 +336,7 @@ def health(run, device, now, free):
 
 def append_health(log, ns, topic, payload):
     day, tod = stamp(ns)
-    clean = payload.replace("\r", "\\r").replace("\n", "\\n")
+    clean = payload.replace("\0", "\\x00").replace("\r", "\\r").replace("\n", "\\n")
     log.file.write(f"{day}T{tod[:8]}Z {topic} {clean}\n")
 
 
@@ -186,15 +353,15 @@ def monitor(path, device):
             print(f"broker rejected connection ({rc})", file=sys.stderr)
             return
         c.subscribe([(topic, 0) for topic in TOPICS])
-        events.put((time.time_ns(), PREFIX + "/status", "online"))
+        events.put((time.time_ns(), time.monotonic_ns(), PREFIX + "/status", "online"))
 
     def message(c, userdata, m):
         # A retained replay must never masquerade as a new field measurement.
         if not m.retain:
-            events.put((time.time_ns(), m.topic, m.payload.decode(errors="replace")))
+            events.put((time.time_ns(), time.monotonic_ns(), m.topic, m.payload.decode(errors="replace")))
 
     def disconnected(c, userdata, rc):
-        events.put((time.time_ns(), PREFIX + "/status", "offline"))
+        events.put((time.time_ns(), time.monotonic_ns(), PREFIX + "/status", "offline"))
 
     client.on_connect, client.on_message, client.on_disconnect = connected, message, disconnected
     client.connect_async(cfg["host"], int(cfg["port"]), 30)
@@ -207,19 +374,19 @@ def monitor(path, device):
         except queue.Empty:
             event = None
         now = time.monotonic()
-        if event and event[1] == PREFIX + "/status":
+        if event and event[2] == PREFIX + "/status":
             due = announce = 0
         try:
             if log is None:
-                log = Log(path)
+                log = Timeline(Log(path))
             if event:
-                append_health(log, *event)
+                log.record(*event)
             if now < due:
                 continue
-            log.refresh()
+            log.tick()
             state = health(RUN, device, now, shutil.disk_usage(path.parent).free)
             if state != prior or now >= announce:
-                append_health(log, time.time_ns(), PREFIX + "/health", state)
+                log.record(time.time_ns(), time.monotonic_ns(), PREFIX + "/health", state)
         except OSError as exc:
             state = "storage_error"
             if state != prior:
