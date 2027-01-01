@@ -160,13 +160,14 @@ def display_data():
         total = batt.get('total_ah', '?')
         print(f"    SOC: {soc}% ({remain}/{total} Ah)")
 
-        # CW flag
-        cw_active = batt.get('cw_active', '0')
-        cw_cells = batt.get('cw_cells', '')
-        if cw_active == '1' and cw_cells:
-            print(f"    CW=Y: cells [{cw_cells}]")
-        else:
-            print(f"    CW=N")
+        # Older gateways populate cw_cells from unrelated diagnostic bits.
+        if 'alarm_info' in batt:
+            if batt.get('cw_active') == '1':
+                print(f"    Cell status active on [{batt.get('cw_cells') or '?'}]")
+            if batt.get('soc_alarm') == '1':
+                print("    SOC alarm active")
+        elif batt.get('cw_active') == '1':
+            print("    Legacy CW indication (cell identity unverified)")
 
         # Balancing
         bal_count = batt.get('balancing_count', '0')

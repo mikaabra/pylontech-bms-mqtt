@@ -295,7 +295,93 @@ static void test_partial_alarm_group_repairs_the_wire() {
     g_pub_total = 0;
 }
 
+static void test_can_flags() {
+    PylontechCAN can("can/test", 5, "can/test/status");
+    g_ms = 1000;
+    for (int n : {0, 5, 6}) {
+        reset_capture();
+        std::vector<uint8_t> frame(8);
+        frame[4] = n;
+        can.handle_0x359(frame);
+        can.publish_diagnostics();
+        check(seen_topic_payload("/can/alarm_summary", n == 0 ? "[0/5 mods]" :
+              n == 5 ? "OK" : "[6/5 mods]"), "module mismatch including first zero frame");
+        if (!n) check(seen_topic_payload("/flags", "0x0000000000000000"), "first raw flags");
+    }
+    // Pylontech CAN V1.2 tables 1-4. Exercise reserved bits too.
+    struct Signal { int bit; const char* topic; };
+    const Signal alarms[] = {
+        {1,"/can/prot_overvolt"}, {2,"/can/prot_undervolt"},
+        {3,"/can/prot_overtemp"}, {4,"/can/prot_undertemp"},
+        {7,"/can/prot_discharge_overcurrent"}, {8,"/can/prot_charge_overcurrent"},
+        {11,"/can/prot_system_error"}, {17,"/can/warn_high_voltage"},
+        {18,"/can/warn_low_voltage"}, {19,"/can/warn_high_temp"},
+        {20,"/can/warn_low_temp"}, {23,"/can/warn_high_discharge_current"},
+        {24,"/can/warn_high_charge_current"}, {27,"/can/warn_comms_fail"}
+    };
+    for (int i = 0; i < 32; ++i) {
+        reset_capture();
+        g_ms += 61000;
+        std::vector<uint8_t> frame(8);
+        frame[4] = 5;
+        frame[i / 8] = 1u << (i % 8);
+        can.handle_0x359(frame);
+        can.publish_diagnostics();
+        for (auto sig : alarms)
+            check(seen_topic_payload(sig.topic, sig.bit == i ? "1" : "0"), sig.topic);
+    }
+    const Signal charge[] = {
+        {7,"/can/charge_enabled"}, {6,"/can/discharge_enabled"}, {5,"/can/force_charge"},
+        {4,"/can/force_charge_ii"}, {3,"/can/request_full_charge"}
+    };
+    for (int size : {1, 2, 8}) {
+        for (int i = 0; i < 8; ++i) {
+            reset_capture();
+            g_ms += 61000;
+            std::vector<uint8_t> frame(size, 0xFF);
+            frame[0] = 1u << i;
+            can.handle_0x35C(frame);
+            can.publish_diagnostics();
+            for (auto sig : charge)
+                check(seen_topic_payload(sig.topic, sig.bit == i ? "1" : "0"), sig.topic);
+        }
+    }
+    reset_capture();
+    can.handle_0x35C({});
+    can.handle_0x35C({0,0,0});
+    can.publish_diagnostics();
+    check(!seen_topic("/can/charge_enabled"), "invalid DLC ignored");
+    reset_capture();
+    g_pub_total = 0;
+}
+
+static void test_can_limits() {
+    PylontechCAN can("can/test", 5, "can/test/status");
+    g_ms = 2500;
+    reset_capture();
+    std::vector<uint8_t> limits{0x14,0x02, 0xC4,0x09, 0x88,0x13, 0xCC,0x01};
+    can.handle_0x351(limits);
+    check(seen_topic_payload("/limit/i_charge", "250.0") &&
+          seen_topic_payload("/limit/i_discharge", "500.0"), "normal limits");
+    reset_capture();
+    --limits[2];  // 249.9 rounds to within 0.1 of 250 in float
+    can.handle_0x351(limits);
+    check(seen_topic_payload("/limit/i_charge", "249.9"), "one-step change");
+    reset_capture();
+    limits[2] = limits[3] = 0xFF;
+    can.handle_0x351(limits);
+    can.handle_0x355({101,0,100,0});
+    g_ms += 61000;
+    can.publish_diagnostics();
+    check(!seen_topic("/limit/i_charge") && !seen_topic("/soc") &&
+          seen_topic_payload("/diag/error_count", "2"), "rejected limits and SOC are counted");
+    reset_capture();
+    g_pub_total = 0;
+}
+
 int main() {
+    test_can_limits();
+    test_can_flags();
     test_alarm_update_retries_after_refusal();
     test_refused_heartbeat_does_not_advance();
     test_half_invalid_extreme_publishes_nothing();

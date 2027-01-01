@@ -62,6 +62,10 @@ def ha_sensor_config(object_id, name, state_topic,
 ├── soc                    # 0-100
 ├── soh                    # 0-100
 ├── flags                  # "0x..."
+├── can/
+│   ├── charge_enabled, discharge_enabled
+│   ├── force_charge, force_charge_ii, request_full_charge
+│   └── alarm_summary, module_count, status_byte7, prot_*, warn_*
 ├── limit/
 │   ├── v_charge_max       # volts
 │   ├── v_low              # volts
@@ -112,8 +116,10 @@ def ha_sensor_config(object_id, name, state_topic,
 │   ├── overvolt_count     # integer
 │   ├── overvolt_active    # 0/1
 │   ├── overvolt_cells     # "3,7" format
-│   ├── cw_active          # 0/1 (Cell Warning)
-│   ├── cw_cells           # "3,7" format
+│   ├── cw_active          # 0/1 (any nonzero cell status)
+│   ├── cw_cells           # one-based GB cell status list
+│   ├── soc_alarm          # extension byte 6 bit 2
+│   ├── alarm_info         # complete validated 0x44 INFO in hex
 │   ├── charge_mosfet      # 0/1
 │   ├── discharge_mosfet   # 0/1
 │   ├── lmcharge_mosfet    # 0/1

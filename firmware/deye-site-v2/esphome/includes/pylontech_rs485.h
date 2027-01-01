@@ -39,10 +39,12 @@ public:
         , hyst_batt_balancing_cells_(num_batteries)
         , hyst_batt_overvolt_cells_(num_batteries)
         , hyst_batt_cw_cells_(num_batteries)
+        , hyst_batt_alarm_info_(num_batteries)
         , hyst_batt_charge_mosfet_(num_batteries)
         , hyst_batt_discharge_mosfet_(num_batteries)
         , hyst_batt_lmcharge_mosfet_(num_batteries)
         , hyst_batt_cw_active_(num_batteries)
+        , hyst_batt_soc_alarm_(num_batteries)
     {
     }
 
@@ -173,6 +175,10 @@ public:
                                 break;
                             case Rs485AnalogStatus::BadTail:
                                 ESP_LOGW("rs485", "Batt %d analog: bad hex in current/voltage/ah/cycles", batt);
+                                handle_analog_failure(batt);
+                                break;
+                            case Rs485AnalogStatus::NoVoltage:
+                                ESP_LOGW("rs485", "Batt %d analog: missing pack or cell voltages", batt);
                                 handle_analog_failure(batt);
                                 break;
                             case Rs485AnalogStatus::Truncated:
@@ -527,6 +533,14 @@ public:
                     snprintf(topic, sizeof(topic), "%s/battery%d/cw_cells", mqtt_prefix_.c_str(), batt);
                     if (publish_raw(topic, batteries_[batt].cw_cells.c_str())) hyst_batt_cw_cells_[idx].commit();
                 }
+                if (hyst_batt_soc_alarm_[idx].decide(batteries_[batt].soc_alarm)) {
+                    snprintf(topic, sizeof(topic), "%s/battery%d/soc_alarm", mqtt_prefix_.c_str(), batt);
+                    if (publish_raw(topic, batteries_[batt].soc_alarm ? "1" : "0")) hyst_batt_soc_alarm_[idx].commit();
+                }
+                if (hyst_batt_alarm_info_[idx].decide(batteries_[batt].alarm_info)) {
+                    snprintf(topic, sizeof(topic), "%s/battery%d/alarm_info", mqtt_prefix_.c_str(), batt);
+                    if (publish_raw(topic, batteries_[batt].alarm_info.c_str())) hyst_batt_alarm_info_[idx].commit();
+                }
             }
 
             if (batteries_[batt].has_analog && batt_min < 99.0f) {
@@ -722,10 +736,11 @@ public:
                 {"state", "State", "", "", ""},
                 {"warnings", "Warnings", "", "", ""},
                 {"alarms", "Alarms", "", "", ""},
-                {"cw_cells", "CW Cells List", "", "", ""},
+                {"cw_cells", "Cell Status List", "", "", ""},
+                {"alarm_info", "Alarm INFO Raw", "", "", ""},
             };
 
-            for (int i = 0; i < 17; i++) {
+            for (size_t i = 0; i < sizeof(batt_sensor_names) / sizeof(*batt_sensor_names); i++) {
                 char obj_id[32], name[48], st[64], uid[64];
                 snprintf(obj_id, sizeof(obj_id), "%s_%s", prefix, batt_sensor_names[i][0]);
                 snprintf(name, sizeof(name), "Battery %d %s", batt, batt_sensor_names[i][1]);
@@ -751,9 +766,10 @@ public:
                 {"charge_mosfet", "Charge MOSFET"},
                 {"discharge_mosfet", "Discharge MOSFET"},
                 {"lmcharge_mosfet", "LM Charge MOSFET"},
-                {"cw_active", "Cell Warning"},
+                {"cw_active", "Cell Status Active"},
+                {"soc_alarm", "SOC Alarm"},
             };
-            for (int i = 0; i < 6; i++) {
+            for (size_t i = 0; i < sizeof(batt_binary_names) / sizeof(*batt_binary_names); i++) {
                 char obj_id[32], name[48], st[64], uid[64];
                 snprintf(obj_id, sizeof(obj_id), "%s_%s", prefix, batt_binary_names[i][0]);
                 snprintf(name, sizeof(name), "Battery %d %s", batt, batt_binary_names[i][1]);
@@ -822,7 +838,7 @@ public:
             }
 
             {
-                char obj_id[32], name[48], st[64], uid[64];
+                char obj_id[40], name[48], st[72], uid[64];
                 snprintf(obj_id, sizeof(obj_id), "%s_alarm_poll_alarm", prefix);
                 snprintf(name, sizeof(name), "Battery %d Alarm Poll Alarm", batt);
                 snprintf(st, sizeof(st), "%s/alarm_poll_alarm", state_prefix);
@@ -909,9 +925,9 @@ private:
     std::vector<HysteresisFloat> hyst_batt_remain_ah_, hyst_batt_total_ah_;
     std::vector<HysteresisInt> hyst_batt_cycles_, hyst_batt_balancing_count_, hyst_batt_overvolt_count_;
     std::vector<HysteresisString> hyst_batt_states_, hyst_batt_warnings_, hyst_batt_alarms_;
-    std::vector<HysteresisString> hyst_batt_balancing_cells_, hyst_batt_overvolt_cells_, hyst_batt_cw_cells_;
+    std::vector<HysteresisString> hyst_batt_balancing_cells_, hyst_batt_overvolt_cells_, hyst_batt_cw_cells_, hyst_batt_alarm_info_;
     std::vector<HysteresisBool> hyst_batt_charge_mosfet_, hyst_batt_discharge_mosfet_, hyst_batt_lmcharge_mosfet_;
-    std::vector<HysteresisBool> hyst_batt_cw_active_;
+    std::vector<HysteresisBool> hyst_batt_cw_active_, hyst_batt_soc_alarm_;
 
     // PublishPacer: 1 ms producer pacing between publishes, feeding the
     // task watchdog between them; the async backend (#42/#44) moved all
@@ -1026,7 +1042,7 @@ private:
     // immediately.
     void assign_slots_(uint32_t now) {
         const uint16_t n60 = (uint16_t) (9 + 11 * num_batteries_);
-        const uint16_t n300 = (uint16_t) (22 * num_batteries_ + 53);   // cells/temps + change types
+        const uint16_t n300 = (uint16_t) ((22 + 12) * num_batteries_ + 3);   // cells/temps + change types
         uint16_t k60 = 0, k300 = 0;
         auto slot_f60 = [&](HysteresisFloat& h) {
             if (h.slot_assigned()) return;
@@ -1087,10 +1103,12 @@ private:
             slot_s300(hyst_batt_balancing_cells_[b]);
             slot_s300(hyst_batt_overvolt_cells_[b]);
             slot_s300(hyst_batt_cw_cells_[b]);
+            slot_s300(hyst_batt_alarm_info_[b]);
             slot_b300(hyst_batt_charge_mosfet_[b]);
             slot_b300(hyst_batt_discharge_mosfet_[b]);
             slot_b300(hyst_batt_lmcharge_mosfet_[b]);
             slot_b300(hyst_batt_cw_active_[b]);
+            slot_b300(hyst_batt_soc_alarm_[b]);
         }
     }
 
@@ -1197,8 +1215,7 @@ private:
         for (int b = 0; b < num_batteries_; b++) {
             if (!batteries_[b].has_alarm) continue;
             if (!batteries_[b].alarms.empty()) {
-                if (!stack_alarms_str.empty()) stack_alarms_str += ",";
-                stack_alarms_str += batteries_[b].alarms;
+                append_alarm_label(stack_alarms_str, batteries_[b].alarms);
             }
         }
         stack_alarms_ = stack_alarms_str;
@@ -1221,7 +1238,9 @@ private:
         batteries_[batt].warnings = scratch.warnings;
         batteries_[batt].alarms = scratch.alarms;
         batteries_[batt].cw_active = scratch.cw_active;
+        batteries_[batt].soc_alarm = scratch.soc_alarm;
         batteries_[batt].cw_cells = scratch.cw_cells;
+        batteries_[batt].alarm_info = scratch.alarm_info;
         batteries_[batt].state = scratch.state;
         return true;
     }

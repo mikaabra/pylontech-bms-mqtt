@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed in the v2 gateway
+
+- Corrected BMS073 voltage and SOC flag offsets. Historical CW cell numbers were derived from pack diagnostics. See the [migration notes](docs/PROTOCOL_REFERENCE.md#migration-and-field-verification-2027-01-01) before comparing histories.
+- Added all XML warning and protection bits, per-pack SOC and raw INFO topics, and validation of truncated alarms and post-reset zero voltage samples.
+- Added CAN force-charge II and full-charge request topics. Fixed first zero flags, module mismatches, missed one-step limit changes and diagnostic accounting for rejected limits and SOC.
+
 ### Planned
 - Hardware testing with Waveshare ESP32-S3-RS485-CAN board
 - Validate ESPHome firmware as drop-in replacement for Python scripts

@@ -94,7 +94,7 @@ This system provides a bridge between Pylontech-compatible BMS (Battery Manageme
 - Per-battery SOC, current, cycles, capacity
 - Cell balancing status (which cells are balancing)
 - Cell overvolt status (which cells are in overvolt)
-- CW (Cell Warning) flags
+- Individual cell status, pack SOC alarm, vendor warnings and protections, raw alarm INFO
 - MOSFET status (charge, discharge, LM charge)
 - Operating state (Charge, Discharge, Float, Full, Standby)
 - Alarm and protection states (separated warnings from alarms)

@@ -151,6 +151,8 @@ struct BatteryData {
     bool charge_mosfet = false;
     bool discharge_mosfet = false;
     bool lmcharge_mosfet = false;
+    bool soc_alarm = false;
+    std::string alarm_info;
     bool cw_active = false;
     std::string cw_cells;
     bool has_analog = false;
@@ -182,6 +184,7 @@ enum class Rs485AnalogStatus {
     BadTemp,
     BadTail,
     Truncated,
+    NoVoltage,
 };
 
 struct Rs485AnalogResult {
@@ -329,6 +332,15 @@ inline Rs485AnalogResult rs485_parse_analog_info(const std::string& data, Batter
         return r;
     }
 
+    // A real post-reset 0x42 returned a valid checksum and zero for all
+    // cell and pack voltages. It cannot establish telemetry freshness.
+    bool any_voltage = false;
+    for (int i = 0; i < r.cells_read; ++i) any_voltage |= temp_cell_voltages[i] > 0;
+    if (!any_voltage || temp_voltage == 0) {
+        r.status = Rs485AnalogStatus::NoVoltage;
+        return r;
+    }
+
     memcpy(out.cell_voltages, temp_cell_voltages, sizeof(temp_cell_voltages));
     for (int t = 0; t < 6; t++) out.cell_temps[t] = temp_cell_temps[t];
     out.current = temp_current;
@@ -339,183 +351,164 @@ inline Rs485AnalogResult rs485_parse_analog_info(const std::string& data, Batter
     return r;
 }
 
-// Decode a 0x44 (alarm/status) INFO payload into `out` (overvolt_*, balanc_*,
-// *_mosfet, warnings, alarms, cw_*, state). Returns false on any non-hex
-// byte where a field is expected; sections completely absent (short frame)
-// read as their defaults and still return true - this is the documented
-// alarm-path behavior (see the "residual" note in pylontech_rs485.h
-// publish_data; the fix is tracked in #37).
-//
-// Alarm/warning split, two distinct sources (do not conflate them):
-// - voltage-status byte (ext_bit+8): the undervolt PROTECT bits (0x08/0x80)
-//   raise alarms; the other six bits are warnings, including all overvolt
-//   states - those fire routinely at full charge on these packs.
-// - status bytes (status_pos): charge status 0x02 raises charge_overcurrent
-//   and module-voltage 0x01/0x02 raises pack_undervolt/pack_overvolt, all
-//   as alarms in both directions.
-// The full-charge behavior of the status bytes is a pending check against
-// captured real frames (tracked in #36); the code-as-documented split above
-// is what ships today.
+// Shoto BMS073-H17-BL08-16S-en-US.xml, teleSignal_Group / Ext_Bit.
+// Zero-based byte positions in the extension, NOT ASCII hex offsets.
+// Keep the Warn/Protect distinction even for rare protections.
+struct Bms073Flag {
+    uint8_t byte;
+    uint8_t bit;
+    bool protect;
+    const char* name;
+};
+
+static constexpr Bms073Flag BMS073_FLAGS[] = {
+    {0, 2, true, "static_balance_timeout"},
+    {1, 0, false, "cell_overvolt_alarm"},
+    {1, 1, true, "cell_overvolt_protect"},
+    {1, 2, false, "cell_undervolt_alarm"},
+    {1, 3, true, "cell_undervolt_protect"},
+    {1, 4, false, "pack_overvolt_alarm"},
+    {1, 5, true, "pack_overvolt_protect"},
+    {1, 6, false, "pack_undervolt_alarm"},
+    {1, 7, true, "pack_undervolt_protect"},
+    {2, 0, false, "charge_overtemp_alarm"},
+    {2, 1, true, "charge_overtemp_protect"},
+    {2, 2, false, "charge_undertemp_alarm"},
+    {2, 3, true, "charge_undertemp_protect"},
+    {2, 4, false, "discharge_overtemp_alarm"},
+    {2, 5, true, "discharge_overtemp_protect"},
+    {2, 6, false, "discharge_undertemp_alarm"},
+    {2, 7, true, "discharge_undertemp_protect"},
+    {3, 0, false, "environment_overtemp_alarm"},
+    {3, 1, true, "environment_overtemp_protect"},
+    {3, 2, false, "environment_undertemp_alarm"},
+    {3, 3, true, "environment_undertemp_protect"},
+    {3, 4, true, "mosfet_overtemp_protect"},
+    {3, 6, false, "fire_alarm"},
+    {3, 7, false, "mosfet_overtemp_alarm"},
+    {4, 0, false, "charge_current_alarm"},
+    {4, 1, true, "charge_current_protect"},
+    {4, 2, true, "secondary_charge_current_protect"},
+    {4, 3, false, "discharge_current_alarm"},
+    {4, 4, true, "discharge_current_protect"},
+    {4, 5, true, "secondary_discharge_current_protect"},
+    {4, 6, true, "short_circuit_protect"},
+    {4, 7, true, "reverse_connection_protect"},
+    {5, 0, true, "charge_current_lock"},
+    {5, 1, true, "discharge_current_lock"},
+    {5, 2, true, "short_circuit_lock"},
+    {6, 2, false, "soc_alarm"},
+    {6, 3, false, "zero_calibration_needed"},
+    {6, 4, false, "gyro_uncalibrated"},
+    {6, 5, true, "gyro_locked"},
+    {7, 0, false, "voltage_difference_failure"},
+    {7, 1, false, "ntc_failure"},
+    {7, 2, false, "afe_failure"},
+    {7, 3, false, "charge_mosfet_failure"},
+    {7, 4, false, "discharge_mosfet_failure"},
+    {7, 5, false, "communication_anti_theft"},
+    {7, 6, false, "current_acquisition_failure"},
+    {7, 7, false, "gyro_failure_alarm"},
+};
+
+// Keep MQTT summaries within HA's 255-character state limit. The complete
+// INFO field remains available even if a large fault set exceeds this.
+inline void append_alarm_label(std::string& list, const std::string& label) {
+    if (list.size() >= 4 && list.compare(list.size() - 4, 4, ",...") == 0) return;
+    if (list.empty() && label.size() <= 255) { list = label; return; }
+    if (list.size() + 1 + label.size() > 251) {
+        list += ",...";
+        return;
+    }
+    if (!list.empty()) list += ",";
+    list += label;
+}
+
+// 0x44 INFO = flags, pack, counted cells, counted temperatures, current,
+// pack voltage, extension count, 11 status bytes and one mode byte.
+// Validate the entire layout before modifying out. In particular a short
+// record must never look like a healthy poll with the last byte as mode.
 inline bool rs485_parse_alarm_info(const std::string& data, BatteryData& out) {
-    bool parse_ok = true;
-    unsigned long hex_val;
+    uint8_t bytes[3 + 16 + 1 + 6 + 3 + 12];
+    const size_t size = data.size() / 2;
+    if (data.size() % 2 || size < 19 || size > sizeof(bytes)) return false;
+    for (size_t i = 0; i < size; ++i) {
+        unsigned long value;
+        if (!parse_hex(data.substr(2 * i, 2), value)) return false;
+        bytes[i] = static_cast<uint8_t>(value);
+    }
+    const size_t cells = bytes[2];
+    if (!cells || cells > 16 || 3 + cells >= size) return false;
+    const size_t temps = bytes[3 + cells];
+    const size_t status = 4 + cells + temps;
+    if (temps > 6 || size != status + 3 + 12 || bytes[status + 2] != 12) return false;
+    const auto* ext = &bytes[status + 3];
 
-    if (data.length() < 6) return false;
-    if (!parse_hex(data.substr(4, 2), hex_val)) return false;
-    int num_cells = (int)hex_val;
-    int overvolt_count = 0;
-    std::string ov_cells_str;
+    out.alarm_info = data;
+    out.alarms.clear();
+    out.warnings.clear();
+    out.overvolt_cells.clear();
+    out.overvolt_count = 0;
+    out.cw_cells.clear();
+    out.balancing_cells.clear();
+    out.balancing_count = 0;
+    out.state.clear();
 
-    for (int c = 0; c < num_cells && c < 16; c++) {
-        int pos = 6 + c * 2;
-        if (pos + 2 <= (int)data.length()) {
-            if (!parse_hex(data.substr(pos, 2), hex_val)) { parse_ok = false; break; }
-            int status = (int)hex_val;
-            if (status == 0x02) {
-                overvolt_count++;
-                if (!ov_cells_str.empty()) ov_cells_str += ",";
-                ov_cells_str += std::to_string(c + 1);
-            }
+    for (const auto& flag : BMS073_FLAGS) {
+        if (ext[flag.byte] & (1u << flag.bit))
+            append_alarm_label(flag.protect ? out.alarms : out.warnings, flag.name);
+    }
+    out.soc_alarm = (ext[6] & 0x04) != 0;
+    out.discharge_mosfet = (ext[8] & 1) != 0;
+    out.charge_mosfet = (ext[8] & 2) != 0;
+    out.lmcharge_mosfet = (ext[8] & 4) != 0;
+
+    // Legacy cw_* MQTT keys now describe actual nonzero GB cell statuses.
+    // These are independent of balancing and of the LCD abbreviation CW.
+    for (size_t i = 0; i < cells; ++i) {
+        const auto code = bytes[3 + i];
+        if (!code) continue;
+        append_alarm_label(out.cw_cells, std::to_string(i + 1));
+        if (code == 2) {
+            ++out.overvolt_count;
+            append_alarm_label(out.overvolt_cells, std::to_string(i + 1));
+        } else if (code == 1) {
+            append_alarm_label(out.warnings, "cell_undervolt_" + std::to_string(i + 1));
+        } else {
+            append_alarm_label(out.warnings, "cell_status_" + std::to_string(i + 1));
         }
     }
+    out.cw_active = !out.cw_cells.empty();
+    for (size_t i = 0; i < temps; ++i) {
+        if (bytes[4 + cells + i])
+            append_alarm_label(out.warnings, "temperature_status_" + std::to_string(i + 1));
+    }
 
-    int balancing = 0;
-    std::string bal_cells_str;
-    bool discharge_mosfet = false, charge_mosfet = false, lmcharge_mosfet = false;
-    std::string warnings_str, alarms_str, state_str;
-    bool cw_active = false;
-    std::string cw_cells_str;
+    // Preserve the established GB current / pack alarm policy separately
+    // from Ext_Bit severities. Leave undocumented codes explicitly visible.
+    const auto current = bytes[status], voltage = bytes[status + 1];
+    if (current) append_alarm_label(out.alarms, current == 2 ? "charge_overcurrent" :
+        current == 1 ? "discharge_overcurrent" : "unknown_current_status");
+    if (voltage) append_alarm_label(out.alarms, voltage == 1 ? "pack_undervolt" :
+        voltage == 2 ? "pack_overvolt" : "unknown_voltage_status");
 
-    if (parse_ok) {
-        int temp_pos = 6 + num_cells * 2;
-        if (temp_pos + 2 <= (int)data.length()) {
-            if (!parse_hex(data.substr(temp_pos, 2), hex_val)) parse_ok = false;
-            else {
-                int num_temps = (int)hex_val;
-                int status_pos = temp_pos + 2 + num_temps * 2;
-                int ext_bit_start = status_pos + 6;
-
-                bool balance_on = false;
-                if (ext_bit_start + 2 <= (int)data.length()) {
-                    if (!parse_hex(data.substr(ext_bit_start, 2), hex_val)) parse_ok = false;
-                    else balance_on = (hex_val & 0x01) != 0;
-                }
-
-                if (parse_ok && balance_on && ext_bit_start + 22 <= (int)data.length()) {
-                    unsigned long b1, b2;
-                    if (!parse_hex(data.substr(ext_bit_start + 18, 2), b1) ||
-                        !parse_hex(data.substr(ext_bit_start + 20, 2), b2)) {
-                        parse_ok = false;
-                    } else {
-                        for (int bit = 0; bit < 8; bit++) {
-                            if (b1 & (1 << bit)) {
-                                balancing++;
-                                if (!bal_cells_str.empty()) bal_cells_str += ",";
-                                bal_cells_str += std::to_string(bit + 1);
-                            }
-                            if (b2 & (1 << bit)) {
-                                balancing++;
-                                if (!bal_cells_str.empty()) bal_cells_str += ",";
-                                bal_cells_str += std::to_string(bit + 9);
-                            }
-                        }
-                    }
-                }
-
-                if (parse_ok && ext_bit_start + 18 <= (int)data.length()) {
-                    if (!parse_hex(data.substr(ext_bit_start + 16, 2), hex_val)) parse_ok = false;
-                    else {
-                        discharge_mosfet = (hex_val & 0x01) != 0;
-                        charge_mosfet = (hex_val & 0x02) != 0;
-                        lmcharge_mosfet = (hex_val & 0x04) != 0;
-                    }
-                }
-
-                if (parse_ok && ext_bit_start + 10 <= (int)data.length()) {
-                    if (!parse_hex(data.substr(ext_bit_start + 8, 2), hex_val)) parse_ok = false;
-                    else {
-                        int voltage_status = (int)hex_val;
-                        if (voltage_status & 0x01) { if (!warnings_str.empty()) warnings_str += ","; warnings_str += "cell_overvolt_alarm"; }
-                        if (voltage_status & 0x02) { if (!warnings_str.empty()) warnings_str += ","; warnings_str += "cell_overvolt_protect"; }
-                        if (voltage_status & 0x04) { if (!warnings_str.empty()) warnings_str += ","; warnings_str += "cell_undervolt_alarm"; }
-                        if (voltage_status & 0x08) { if (!alarms_str.empty()) alarms_str += ","; alarms_str += "cell_undervolt_protect"; }
-                        if (voltage_status & 0x10) { if (!warnings_str.empty()) warnings_str += ","; warnings_str += "pack_overvolt_alarm"; }
-                        if (voltage_status & 0x20) { if (!warnings_str.empty()) warnings_str += ","; warnings_str += "pack_overvolt_protect"; }
-                        if (voltage_status & 0x40) { if (!warnings_str.empty()) warnings_str += ","; warnings_str += "pack_undervolt_alarm"; }
-                        if (voltage_status & 0x80) { if (!alarms_str.empty()) alarms_str += ","; alarms_str += "pack_undervolt_protect"; }
-                    }
-                }
-
-                if (parse_ok && status_pos + 2 <= (int)data.length()) {
-                    if (!parse_hex(data.substr(status_pos, 2), hex_val)) parse_ok = false;
-                    else if (hex_val == 0x02) { if (!alarms_str.empty()) alarms_str += ","; alarms_str += "charge_overcurrent"; }
-                }
-                if (parse_ok && status_pos + 4 <= (int)data.length()) {
-                    if (!parse_hex(data.substr(status_pos + 2, 2), hex_val)) parse_ok = false;
-                    else {
-                        int module_voltage_status = (int)hex_val;
-                        if (module_voltage_status == 0x01) { if (!alarms_str.empty()) alarms_str += ","; alarms_str += "pack_undervolt"; }
-                        else if (module_voltage_status == 0x02) { if (!alarms_str.empty()) alarms_str += ","; alarms_str += "pack_overvolt"; }
-                    }
-                }
-
-                if (parse_ok && status_pos + 22 <= (int)data.length()) {
-                    unsigned long cw1, cw2;
-                    if (!parse_hex(data.substr(status_pos + 18, 2), cw1) ||
-                        !parse_hex(data.substr(status_pos + 20, 2), cw2)) {
-                        parse_ok = false;
-                    } else {
-                        cw_active = (cw1 != 0) || (cw2 != 0);
-                        for (int bit = 0; bit < 8; bit++) {
-                            if (cw1 & (1 << bit)) {
-                                if (!cw_cells_str.empty()) cw_cells_str += ",";
-                                cw_cells_str += std::to_string(bit + 1);
-                            }
-                            if (cw2 & (1 << bit)) {
-                                if (!cw_cells_str.empty()) cw_cells_str += ",";
-                                cw_cells_str += std::to_string(bit + 9);
-                            }
-                        }
-                    }
-                }
-
-                if (parse_ok && data.length() >= 2) {
-                    if (!parse_hex(data.substr(data.length() - 2, 2), hex_val)) parse_ok = false;
-                    else {
-                        int last_byte = (int)hex_val;
-                        if (last_byte & 0x01) state_str += "Discharge";
-                        if (last_byte & 0x02) { if (!state_str.empty()) state_str += ","; state_str += "Charge"; }
-                        if (last_byte & 0x04) { if (!state_str.empty()) state_str += ","; state_str += "Float"; }
-                        if (last_byte & 0x08) { if (!state_str.empty()) state_str += ","; state_str += "Full"; }
-                        if (last_byte & 0x10) { if (!state_str.empty()) state_str += ","; state_str += "Standby"; }
-                        // bit 5 Shutdown: 0x20 in the vendor parameter file's
-                        // mode-text table (BMS073-H17-BL08-16S-en-US.xml, same
-                        // sequence as Charge/Float/Full/Standby - stronger
-                        // evidence than our own doc). Normal traffic isn't
-                        // expected to show the bit (no real frames captured
-                        // yet; the #36 captures are what test it), so it
-                        // stays unconfirmed on hardware unless a pack is
-                        // ever seen in shutdown
-                        if (last_byte & 0x20) { if (!state_str.empty()) state_str += ","; state_str += "Shutdown"; }
-                    }
+    if (ext[0] & 1) {
+        for (size_t bit = 0; bit < 8; ++bit) {
+            for (size_t bank = 0; bank < 2; ++bank) {
+                size_t index = bit + 8 * bank;
+                if (index < cells && (ext[9 + bank] & (1u << bit))) {
+                    ++out.balancing_count;
+                    append_alarm_label(out.balancing_cells, std::to_string(index + 1));
                 }
             }
         }
     }
-
-    if (!parse_ok) return false;
-
-    out.overvolt_count = overvolt_count;
-    out.overvolt_cells = ov_cells_str;
-    out.balancing_count = balancing;
-    out.balancing_cells = bal_cells_str;
-    out.discharge_mosfet = discharge_mosfet;
-    out.charge_mosfet = charge_mosfet;
-    out.lmcharge_mosfet = lmcharge_mosfet;
-    out.warnings = warnings_str;
-    out.alarms = alarms_str;
-    out.cw_active = cw_active;
-    out.cw_cells = cw_cells_str;
-    out.state = state_str.empty() ? "Idle" : state_str;
+    static constexpr const char* modes[] = {
+        "Discharge", "Charge", "Float", "Full", "Standby", "Shutdown"
+    };
+    for (size_t i = 0; i < 6; ++i)
+        if (ext[11] & (1u << i)) append_alarm_label(out.state, modes[i]);
+    if (ext[11] & 0xC0) append_alarm_label(out.state, "Unknown");
+    if (!ext[11]) out.state = "Idle";
     return true;
 }

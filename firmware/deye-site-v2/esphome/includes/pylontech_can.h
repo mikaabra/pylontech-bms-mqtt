@@ -27,12 +27,11 @@ public:
 
         if (x.size() < 8) { error_count_++; return; }
 
-        last_can_rx_ = millis(); has_can_rx_ = true;
-        availability_.mark_online(esphome::mqtt::global_mqtt_client);
-
         float v_charge_max = can_le_u16(x[0], x[1]) / 10.0f;
-        float i_charge_lim = can_le_u16(x[2], x[3]) / 10.0f;
-        float i_dis_lim = can_le_u16(x[4], x[5]) / 10.0f;
+        // V1.2 specifies signed limits. This installation accepts only
+        // nonnegative magnitudes and uses Shoto's low-voltage extension.
+        float i_charge_lim = static_cast<int16_t>(can_le_u16(x[2], x[3])) / 10.0f;
+        float i_dis_lim = static_cast<int16_t>(can_le_u16(x[4], x[5])) / 10.0f;
         float v_low_lim = can_le_u16(x[6], x[7]) / 10.0f;
 
         if (v_charge_max >= 30.0f && v_charge_max <= 65.0f &&
@@ -40,13 +39,17 @@ public:
             i_charge_lim >= 0.0f && i_charge_lim <= 500.0f &&
             i_dis_lim >= 0.0f && i_dis_lim <= 500.0f) {
 
+            last_can_rx_ = millis(); has_can_rx_ = true;
+            availability_.mark_online(esphome::mqtt::global_mqtt_client);
             uint32_t now = millis();
             bool heartbeat = (now - hys_v_charge_max_.last_publish >= 60000);
+            // The input resolution is 0.1. Equality on consistently scaled
+            // values catches a one-step change even when subtraction rounds down.
             bool changed = hys_v_charge_max_.first ||
-                           (fabs(v_charge_max - hys_v_charge_max_.last_val) >= 0.1f) ||
-                           (fabs(v_low_lim - hys_v_low_.last_val) >= 0.1f) ||
-                           (fabs(i_charge_lim - hys_i_charge_.last_val) >= 0.1f) ||
-                           (fabs(i_dis_lim - hys_i_discharge_.last_val) >= 0.1f) ||
+                           v_charge_max != hys_v_charge_max_.last_val ||
+                           v_low_lim != hys_v_low_.last_val ||
+                           i_charge_lim != hys_i_charge_.last_val ||
+                           i_dis_lim != hys_i_discharge_.last_val ||
                            limits_dirty_;
 
             if (changed || heartbeat) {
@@ -79,6 +82,9 @@ public:
                     limits_dirty_ = true;
                 }
             }
+        } else {
+            // Discarded limits or SOC must be visible even on an otherwise live bus.
+            error_count_++;
         }
     }
 
@@ -89,13 +95,12 @@ public:
 
         if (x.size() < 4) { error_count_++; return; }
 
-        last_can_rx_ = millis(); has_can_rx_ = true;
-        availability_.mark_online(esphome::mqtt::global_mqtt_client);
-
         uint16_t soc = can_le_u16(x[0], x[1]);
         uint16_t soh = can_le_u16(x[2], x[3]);
 
         if (soc <= 100 && soh <= 100) {
+            last_can_rx_ = millis(); has_can_rx_ = true;
+            availability_.mark_online(esphome::mqtt::global_mqtt_client);
             uint32_t now = millis();
             bool heartbeat = (now - last_soc_publish_ >= 60000);
             bool ok = true;
@@ -121,6 +126,9 @@ public:
             if (heartbeat && ok) {
                 last_soc_publish_ = now;
             }
+        } else {
+            // Discarded limits or SOC must be visible even on an otherwise live bus.
+            error_count_++;
         }
     }
 
@@ -170,13 +178,14 @@ public:
         status_byte7_ = x[7];
 
         uint32_t now = millis();
-        bool changed = (flags != last_flags_value_);
+        bool changed = !flags_published_ || flags != last_flags_value_;
         bool heartbeat = (now - last_flags_publish_ >= 60000);
 
         if (changed || heartbeat) {
             char buf[32];
             snprintf(buf, sizeof(buf), "0x%016llX", flags);
             if (publish_topic("/flags", buf)) {
+                flags_published_ = true;
                 last_flags_value_ = flags;
                 last_flags_publish_ = now;
             }
@@ -188,26 +197,13 @@ public:
         BcScopeGuard bc_frame_guard_;
         frame_count_++;
 
-        if (x.size() < 8) { error_count_++; return; }
+        // Pylontech V1.2 table 5 uses byte 0. Shoto pads it to 8 bytes.
+        if (x.size() != 1 && x.size() != 2 && x.size() != 8) { error_count_++; return; }
 
         last_can_rx_ = millis(); has_can_rx_ = true;
         availability_.mark_online(esphome::mqtt::global_mqtt_client);
         received_0x35C_ = true;
-
-        uint8_t flags = x[0];
-        bool charge_en = (flags & 0x80) != 0;
-        bool discharge_en = (flags & 0x40) != 0;
-        bool force_chg = (flags & 0x20) != 0;
-
-        bool changed = (charge_en != charge_enabled_) ||
-                       (discharge_en != discharge_enabled_) ||
-                       (force_chg != force_charge_request_);
-
-        if (changed) {
-            charge_enabled_ = charge_en;
-            discharge_enabled_ = discharge_en;
-            force_charge_request_ = force_chg;
-        }
+        charge_flags_ = x[0] & 0xF8;
     }
 
     void handle_0x370(const std::vector<uint8_t>& x) {
@@ -347,18 +343,15 @@ public:
         availability_.heartbeat(esphome::mqtt::global_mqtt_client);
 
         if (received_0x35C_) {
-            uint8_t charge_state = 0;
-            if (charge_enabled_) charge_state |= 0x01;
-            if (discharge_enabled_) charge_state |= 0x02;
-            if (force_charge_request_) charge_state |= 0x04;
-
-            if (charge_state != last_charge_state_ || (now - last_charge_publish_ >= 60000) ||
+            if (charge_flags_ != last_charge_state_ || (now - last_charge_publish_ >= 60000) ||
                 charge_dirty_) {
-                bool ok = publish_mqtt_bool("/can/charge_enabled", charge_enabled_);
-                ok = publish_mqtt_bool("/can/discharge_enabled", discharge_enabled_) && ok;
-                ok = publish_mqtt_bool("/can/force_charge", force_charge_request_) && ok;
+                bool ok = publish_mqtt_bool("/can/charge_enabled", charge_flags_ & 0x80);
+                ok = publish_mqtt_bool("/can/discharge_enabled", charge_flags_ & 0x40) && ok;
+                ok = publish_mqtt_bool("/can/force_charge", charge_flags_ & 0x20) && ok;
+                ok = publish_mqtt_bool("/can/force_charge_ii", charge_flags_ & 0x10) && ok;
+                ok = publish_mqtt_bool("/can/request_full_charge", charge_flags_ & 0x08) && ok;
                 if (ok) {
-                    last_charge_state_ = charge_state;
+                    last_charge_state_ = charge_flags_;
                     last_charge_publish_ = now;
                     charge_dirty_ = false;
                 } else {
@@ -616,9 +609,11 @@ public:
         const char* bin_names[][3] = {
             {"charge_enabled", "CAN Charge Enabled", "mdi:battery-charging"},
             {"discharge_enabled", "CAN Discharge Enabled", "mdi:battery-minus"},
-            {"force_charge", "CAN Force Charge Request", "mdi:battery-alert"},
+            {"force_charge", "CAN Force Charge Request I", "mdi:battery-alert"},
+            {"force_charge_ii", "CAN Force Charge Request II", "mdi:battery-alert"},
+            {"request_full_charge", "CAN Request Full Charge", "mdi:battery-charging"},
         };
-        for (int i = 0; i < 3; i++) {
+        for (size_t i = 0; i < sizeof(bin_names) / sizeof(*bin_names); i++) {
             char uid[64];
             snprintf(uid, sizeof(uid), "deye_bms_can_%s", bin_names[i][0]);
             char st[80];
@@ -720,12 +715,11 @@ private:
     HysteresisInt hys_soh_;
     uint32_t last_soc_publish_ = 0;
 
+    bool flags_published_ = false;
     uint64_t last_flags_value_ = 0;
     uint32_t last_flags_publish_ = 0;
 
-    bool charge_enabled_ = true;
-    bool discharge_enabled_ = true;
-    bool force_charge_request_ = false;
+    uint8_t charge_flags_ = 0;
     uint8_t last_charge_state_ = 0xFF;
     uint32_t last_charge_publish_ = 0;
 
@@ -772,7 +766,7 @@ private:
     bool cells_dirty_ = false;
     bool charge_dirty_ = false;
     bool diag_dirty_ = false;
-    bool alarms_dirty_ = false;
+    bool alarms_dirty_ = true;
 
     // Commit-on-acceptance (gateway feedback P2, ported from the RS485
     // handler's #53 contract): async pool semantics make false =
@@ -801,6 +795,7 @@ private:
         hys_cell_v_min_.reset();
         hys_cell_v_max_.reset();
 
+        flags_published_ = false;
         last_flags_value_ = 0;
         last_flags_publish_ = 0;
         last_soc_publish_ = 0;
@@ -815,7 +810,7 @@ private:
         cells_dirty_ = false;
         charge_dirty_ = false;
         diag_dirty_ = false;
-        alarms_dirty_ = false;
+        alarms_dirty_ = true;
     }
 
     bool publish_mqtt_bool(const char* suffix, bool value) {
@@ -847,9 +842,10 @@ private:
         if (warn_high_discharge_current_) { if (!alarms.empty()) alarms += ","; alarms += "W:HDI"; }
         if (warn_high_charge_current_) { if (!alarms.empty()) alarms += ","; alarms += "W:HCI"; }
         if (warn_comms_fail_) { if (!alarms.empty()) alarms += ","; alarms += "W:COMM"; }
-        if (module_count_ > 0 && module_count_ < num_batteries_) {
-            char buf[16];
-            snprintf(buf, sizeof(buf), " [%d/%d mods]", module_count_, num_batteries_);
+        if (module_count_ != num_batteries_) {
+            char buf[32];
+            if (!alarms.empty()) alarms += " ";
+            snprintf(buf, sizeof(buf), "[%d/%d mods]", module_count_, num_batteries_);
             alarms += buf;
         }
         return alarms.empty() ? "OK" : alarms;

@@ -105,7 +105,7 @@ static void run_alarm_cycle(TH& th, const std::string& resp, uint32_t t) {
 static void test_bad_alarm_frame_preserves_totals() {
     TH th;
     const std::string good_alarm = response_frame(ALARM_FULL);
-    const std::string bad_alarm = response_frame(std::string(80, 'G'));
+    const std::string bad_alarm = response_frame(std::string(ALARM_FULL).substr(0, 66));
 
     // round A: healthy analog + a full alarm frame (pack_undervolt active)
     run_analog_cycle(th, response_frame(ANALOG_FULL), 40000);
@@ -115,6 +115,10 @@ static void test_bad_alarm_frame_preserves_totals() {
           "good frame: stack alarms published with the pack's active alarms");
     check(seen_topic_payload("battery0/alarm_poll_alarm", "OFF"),
           "repair pass stamps the alarm poll OFF (healthy)");
+
+    check(seen_topic_payload("battery0/cw_cells", "3,5") &&
+          seen_topic_payload("battery0/soc_alarm", "1") &&
+          seen_topic_payload("battery0/alarm_info", ALARM_FULL), "alarm data reaches MQTT");
 
     // round B: ONE checksum-valid, unparseable alarm response
     reset_capture();

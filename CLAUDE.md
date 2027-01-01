@@ -61,6 +61,7 @@ Desktop oracle tests run directly with clang, no esphome toolchain needed:
 
 ```bash
 cd firmware/deye-site-v2/esphome
+python3 tests/test_bms073_vendor.py
 for t in test_breadcrumbs test_discovery_driver test_rs485_info_decode test_rs485_temp_decode test_bms_link_sniffer_core test_bms_link_sniffer_inject test_bms_link_sniffer_read test_bms_link_sniffer_telecontrol test_pylontech_can test_pylontech_rs485_handler test_value_pacing; do
   clang++ -std=gnu++20 -Wall -Wextra -I. -Itests/stubs -Iincludes -iquote ../../shared/esphome tests/$t.cpp -o /tmp/$t && /tmp/$t
 done
@@ -68,7 +69,7 @@ done
 
 - **`test_pylontech_can.cpp`** — CAN gateway handler oracle (pytest-style stub host for pylontech_can.h): commit-on-acceptance (a refused publish advances no hysteresis state/timestamp, so the next diagnostic pass re-sends it; gateway feedback round 2026-11-14) + half-invalid cell extremes publish nothing (no false delta-0.000 "balanced battery") + the partial-group dirty latch (a partially-landed alarm group repairs the wire on the next pass, not at the heartbeat) + silent freezes are counted (half-invalid cell extremes and out-of-gate temps surface in the diag error counter — frame-age stale detection never fires on a live bus)
 - **`test_pylontech_rs485_handler.cpp`** — RS485 handler state-machine oracle through the stub UART (tests/stubs/esphome/components/uart/uart.h): one checksum-valid-but-unparseable alarm frame preserves the previous valid alarm set (emptying stack alarms is the 10-strike poll-alarm transition's exclusive privilege), and checksum-valid-but-unusable analog responses never mark the channel online (freshness/online live in the decoded branch only)
-- **`test_discovery_driver.cpp`** — the two-stream discovery driver: 15-tick convergence (36 CAN + 261 RS485 sites), starvation negative control (pins the pre-#44 semantics at 132 ticks / 2,637 publishes), pool-rejection resume, reconnect + short-gap cursor rewind, yaml-exact button blast. Models stream sizes, not real payloads — the on-device retained-config count (285) is the real-stream proof.
+- **`test_discovery_driver.cpp`** — the two-stream discovery driver: 16-tick convergence (38 CAN + 271 RS485 sites), starvation negative control (pins the pre-#44 semantics at 272 ticks / 5,439 publishes), pool-rejection resume, reconnect + short-gap cursor rewind, yaml-exact button blast. Measures both handler streams with stub MQTT before modeling retries.
 - **`test_breadcrumbs.cpp`** — breadcrumb stage marks, snapshot/report gating, result-controllable stub MQTT client
 - **`test_rs485_info_decode.cpp`** / **`test_rs485_temp_decode.cpp`** — RS485 INFO + temperature decoders (fixtures shared via `tests/fixtures/pylontech_frame_fixtures.h`)
 - **`test_value_pacing.cpp`** — issue #53 pacing oracle: pool-only admission (the 29-slot pool is the only gate, concurrent-drain sim), fixed slot occurrences (change types included), commit-on-acceptance retry, pass stops at the first client refusal, storm fairness + bounded cell recovery, flap resilience (slots immovable through 30 s flaps; reconnect catch-up burst bounded by the pass stop; post-flap steady passes fit the pool), slow-drain shaping
@@ -121,7 +122,7 @@ id(handler) = (void*) new HandlerType();
 
 `deye-bms-can` runs with `idf_send_async: true` (issue #42 fix, merged 1919071): publishes enqueue into esphome's 29-usable-slot pool (MQTT_QUEUE_LENGTH=30) and a dedicated mqtt task performs all network I/O — the main loop task never blocks on a publish, so the mechanism behind the 2026-11-01 crash is closed (the device survived a 45 s stall test 2026-11-01; the original 02:00 trigger itself is still unidentified). Consequences: "accepted" means queued, not delivered; queued-but-unsent items are discarded on disconnect, so every new connection rewinds the discovery cursors.
 
-Discovery streams (CAN + RS485) are resumable: per-handler cursor + shared `PublishBudget(20)` per tick converges in ~15 ticks / 297 messages; a completed stream is a skip-all no-op. The 3s tick order is: crash report first → once-per-connection resets → budgeted discovery (incomplete passes log one WARN and resume next tick). `rack-solar-bridge` is still on the synchronous publish path — async adoption is issue #45.
+Discovery streams (CAN + RS485) are resumable: per-handler cursor + shared `PublishBudget(20)` per tick converges in ~16 ticks / 309 messages; a completed stream is a skip-all no-op. The 3s tick order is: crash report first → once-per-connection resets → budgeted discovery (incomplete passes log one WARN and resume next tick). `rack-solar-bridge` is still on the synchronous publish path — async adoption is issue #45.
 
 ESPHome's `on_connect` trigger doesn't fire reliably on ESP32-S3 + ESP-IDF 5.5.5. All v2 firmware use a 3s interval polling pattern with `mqtt_disconnect_count` debounce (6s) for broker-restart recovery.
 
