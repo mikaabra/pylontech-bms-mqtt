@@ -129,17 +129,15 @@ static std::string poll_req(int pack, const char* cid2) {
 
 static void pair_at(Harness& h, int pack, uint32_t t) {
     send(h.c, poll_req(pack, "42"), t);
-    send(h.c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(h.c, link_reply(pack), t + 15);
 }
 
 // the master's STATUS poll (CID2 44): the answer family whose LENID is
-// also 9052 - the reviewer's blocker case. REAL_44_RESPONSE is the real
-// captured frame, battery 0001, exactly the telemetry the rotations
-// carry throughout, and exactly what must never be eaten as a probe
-// answer.
+// also 9052 - the reviewer's blocker case. The fixture mirrors the requested
+// pack in the captured layout. Never consume a status reply as probe identity.
 static void status_pair_at(Harness& h, int pack, uint32_t t) {
     send(h.c, poll_req(pack, "44"), t);
-    send(h.c, std::string(REAL_44_RESPONSE) + "\r", t + 15);
+    send(h.c, link_reply(pack, true), t + 15);
 }
 
 static void bare_ack_at(BmsLinkCore& c, uint32_t t_ms) {

@@ -339,8 +339,8 @@ public:
         return v >= 0 ? (float)v : NAN;
     }
     float pack_age_s(int p) const {
-        uint32_t last = core_.pack(p).last_response_ms;
-        return last ? (float)(esphome::millis() - last) / 1000.0f : NAN;
+        const auto& pack = core_.pack(p);
+        return pack.responses ? (float)(esphome::millis() - pack.last_response_ms) / 1000.0f : NAN;
     }
 
 private:

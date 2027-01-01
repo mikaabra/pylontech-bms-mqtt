@@ -115,7 +115,9 @@ static std::string poll_req(int pack, const char* cid2) {
 // one full master slot pair: request at t, response at t+15
 static void pair_at(Harness& h, int pack, uint32_t t) {
     send(h.c, poll_req(pack, "42"), t);
-    send(h.c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(h.c, link_reply(pack), t + 15);
+    check(pack >= 1 && pack <= 4 && h.c.pack(pack).responding && h.c.pack(pack).last_response_ms == t + 15,
+          "timing fixture supplies a valid telemetry pair");
 }
 
 // Clean A222 block interior with a chosen battery number and a patched
@@ -596,8 +598,8 @@ static void test_aim_stale_prediction_unlocks_until_relock() {
                                   // last long is 12.1 s old: STALE -> refuse
     check(h.r.status() == ReadController::Status::Armed,
           "in-band corridor tick refuses on a stale prediction (>10 s)");
-    pair_at(h, 5, 14000);         // gap 1105 -> RE-LOCK (long open 12895)
-    pair_at(h, 6, 14705);         // gap 690, ends 14720: corridor by the
+    pair_at(h, 1, 14000);         // gap 1105 -> RE-LOCK (long open 12895)
+    pair_at(h, 2, 14705);         // gap 690, ends 14720: corridor by the
                                   // fresh lock (15406 - 14720 = 686)
     h.r.tick(14970);              // since 250: fresh lock, in band
     check(h.r.status() == ReadController::Status::WaitBlock,
@@ -668,7 +670,7 @@ static void test_aim_expires_without_long_observed() {
 }
 
 // The missed-long unlock's oracle (1) - THE 01b CLASS, named for what it
-// is: this is the OLD #99 696 fixture bus, preserved verbatim on
+// is: this preserves the OLD #99 696 timing with valid pack IDs on
 // purpose. Anchor long opens 1015 (prediction 3526), the ordinary
 // 469-ms pairs stream straight through the predicted long - it never
 // arrives - and then a quiet opens whose lead is 696 in-window ONLY
@@ -685,9 +687,9 @@ static void test_01b_missed_long_blocks_corridor_fire() {
     pair_at(h, 3, 3564);          // gap 469: prediction 3526 missed (the
                                   // quiet [3095, 3564] straddles it, regular)
     pair_at(h, 4, 4048);          // gap 469, ends 4063
-    pair_at(h, 5, 4532);          // gap 469, ends 4547
-    pair_at(h, 6, 5016);          // gap 469, ends 5031
-    pair_at(h, 7, 5326);          // gap 295, ends 5341: quiet opens 5341.
+    pair_at(h, 1, 4532);          // gap 469, ends 4547
+    pair_at(h, 2, 5016);          // gap 469, ends 5031
+    pair_at(h, 3, 5326);          // gap 295, ends 5341: quiet opens 5341.
                                   // Old slide: prediction shifted to 6037,
                                   // lead 696 - THE 01b fire. New: unlocked.
     check(h.r.request(0x01, 0x4C, false, 0, 5360, true), "aimed read armed (01b case)");
@@ -708,17 +710,17 @@ static void test_aim_relock_after_miss_fires_next_corridor() {
     pair_at(h, 2, 3080);          // LOCK, long open 1015; ends 3095
     pair_at(h, 3, 3564);          // prediction 3526 missed; ends 3579
     pair_at(h, 4, 4048);          // ends 4063
-    pair_at(h, 5, 4532);          // ends 4547
-    pair_at(h, 6, 5016);          // ends 5031
-    pair_at(h, 7, 5326);          // ends 5341
+    pair_at(h, 1, 4532);          // ends 4547
+    pair_at(h, 2, 5016);          // ends 5031
+    pair_at(h, 3, 5326);          // ends 5341
     check(h.r.request(0x01, 0x4C, false, 0, 5360, true), "aimed read armed (re-lock case)");
     h.r.tick(5591);               // the 01b candidate: holds while unlocked
     check(h.r.status() == ReadController::Status::Armed,
           "unlocked predictor holds at the 01b-class candidate");
-    pair_at(h, 8, 6460);          // gap 1119 -> RE-LOCK (observed long,
+    pair_at(h, 4, 6460);          // gap 1119 -> RE-LOCK (observed long,
                                   // quiet-open 5341); next prediction
                                   // 5341 + 2511 = 7852; ends 6475
-    pair_at(h, 9, 7155);          // gap 680 (ordinary), ends 7170: corridor
+    pair_at(h, 1, 7155);          // gap 680 (ordinary), ends 7170: corridor
                                   // quiet opens 7170, lead 7852 - 7170 = 682
     h.r.tick(7420);               // since 250: re-locked + fresh, in band,
                                   // fire before 7852 - no further miss

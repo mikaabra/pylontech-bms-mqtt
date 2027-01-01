@@ -23,11 +23,9 @@
 //   CID2 "00"                 -> response (RTN 00); paired to the open slot
 //                                 (LENID length 0 = the bare ack — special)
 //   anything else             -> config-plane traffic -> anomaly
-//   ADR/VER are recorded but not classified on: third-party client requests
-//   (ADR 00, the proven in-stack probe shape) use the same CID2 space.
-// Pass attribution is by the REQUEST's pack index, never by response
-// content — the half-duplex bus answers exactly one responder per slot,
-// and response INFO is not decoded in v1.
+// A clean slot requires an observed Link poll for 01..04 followed by
+// its matching telemetry reply. Recovery polls use ADR 00 too, so the
+// envelope cannot distinguish a byte-identical third-party poll.
 // ---------------------------------------------------------------------------
 
 #include <cstdint>
@@ -47,6 +45,10 @@ class TeleOpController;
 // ---- constants ------------------------------------------------------------
 static constexpr int      kNumPacks          = 4;     // Link slaves 01..04
 static constexpr uint32_t kWatchdogTripMs   = 2000;  // over 624 & 1264 ms slots
+// Independent Pi captures: <=162 ms from poll end through response CR,
+// and up to 6.29 s between replies to a given pack in active rotation.
+static constexpr uint32_t kReplyWindowMs    = 350;
+static constexpr uint32_t kResponseFreshMs  = 15000;
 static constexpr int      kPackMuteSlots    = 3;     // unanswered consecutive polls
 static constexpr uint32_t kByteGapGarbleMs  = 100;   // silence inside a frame = garbled
 static constexpr size_t   kMaxFrameChars    = 600;   // A222 block responses ~590 + slack
@@ -262,7 +264,7 @@ static constexpr uint32_t kPreLongStaleMs     = 10000;   // unlock after this lo
 static constexpr uint32_t kPreLongFireFromMs  = 250;     // re-derived fire band, lower bound
 static constexpr uint32_t kPreLongFireToMs    = 300;     // re-derived fire band, upper bound
 static constexpr uint32_t kAckDeadlineMs   = 150;
-static constexpr int32_t  kCadenceFreshMs  = 1500;
+static constexpr uint32_t kCadenceFreshMs  = 1500;
 static constexpr uint32_t kArmExpiryMs    = 6000;
 static constexpr uint32_t kTxDueCooldownMs = 4000;
 
@@ -456,7 +458,7 @@ enum class EventKind {
     AnomalyGarbled,   // frame aborted: byte-silence, embedded '~', overlong
     AnomalyNoise,     // bytes outside any frame
     AnomalyAck,       // bare ack outside an expected injection wait
-    AnomalyUnpaired,  // response with no open request slot (after first request seen)
+    AnomalyUnpaired,  // no open slot, late reply or identity/layout mismatch
     WatchdogTrip,     // no request start within kWatchdogTripMs after cadence established
     WatchdogRecover,
     PackMute,         // pack hit kPackMuteSlots unanswered polls
@@ -513,6 +515,7 @@ public:
                     frame_end_t_ms_ = t_ms;
                     noise_open_ = false;
                 } else {
+                    open_req_.disturbed = true;
                     noise_bytes_++;
                     if (!noise_open_) {
                         noise_open_ = true;
@@ -566,10 +569,20 @@ public:
             release_pending_ = false;
             push_event(EventKind::RingReleased, t_ms, 0, "incident window released");
         }
+        // An omitted pack need never accumulate three unanswered polls.
+        // Age it out without inventing a mute event or changing the ring.
+        for (int p = 1; p <= kNumPacks; ++p) {
+            auto& pack = packs_[p];
+            if (pack.responding && t_ms - pack.last_response_ms > kResponseFreshMs)
+                pack.responding = false;
+        }
         // slot watchdog
         if (!watchdog_tripped_ && has_requests_ &&
             t_ms - last_request_start_ms_ > kWatchdogTripMs) {
             watchdog_tripped_ = true;
+            long_open_seen_ = false;  // a pre-outage anchor cannot qualify a later gap
+            for (int p = 1; p <= kNumPacks; ++p) packs_[p].responding = false;
+            if (open_req_.valid) close_open_slot_unanswered();
             push_event(EventKind::WatchdogTrip, t_ms, 0, "no request for >2 s");
             anomalies_++;
             ring_now(t_ms, "(watchdog)");
@@ -602,7 +615,7 @@ public:
     //     candidate until an observed long re-anchors the phase.
     bool pre_long_quiet(uint32_t quiet_open_ms, uint32_t now_ms) const {
         if (!long_open_seen_) return false;
-        if ((int32_t)(now_ms - last_long_open_ms_) > (int32_t)kPreLongStaleMs) return false;
+        if (now_ms - last_long_open_ms_ > kPreLongStaleMs) return false;
         uint32_t p = last_long_open_ms_ + kLongGapPeriodMs;
         int32_t lead = (int32_t)(p - quiet_open_ms);
         return lead >= (int32_t)kPreLongLeadMinMs && lead <= (int32_t)kPreLongLeadMaxMs;
@@ -695,7 +708,7 @@ public:
     // recently. No request ever seen, or a stale cadence, both read as
     // not-established - silence alone is not a window.
     bool bus_established(uint32_t now) const {
-        return has_requests_ && (int32_t)(now - last_request_start_ms_) <= kCadenceFreshMs;
+        return has_requests_ && !watchdog_tripped_ && now - last_request_start_ms_ <= kCadenceFreshMs;
     }
 
     // last anomaly line (Last Anomaly entity) — built on drain by the wrapper
@@ -768,7 +781,14 @@ private:
         std::string info = raw.substr(12, (size_t)len);
 
         if (cid2 == "42" || cid2 == "44") {
-            on_request(t_ms, cid2, info);
+            // ADR steps down with membership and can be 00 at discovery.
+            // Reject invalid polls before they can reset the watchdog or
+            // supply cadence to an armed operation.
+            if (raw.compare(0, 2, "80") != 0 || raw[2] < '0' || raw[2] > '5' ||
+                raw[3] != '0' || raw.compare(4, 2, "D5") != 0 || info.size() != 2 ||
+                info[0] != '0' || info[1] < '1' || info[1] > '0' + kNumPacks)
+                return malformed(t_ms, raw, "invalid Link poll");
+            on_request(t_ms, cid2, info[1] - '0');
             return;
         }
         if (cid2 == "00") {
@@ -785,7 +805,7 @@ private:
             // is recorded, not argued about (the 17:18 lesson) - see
             // record_probe_stray_ for the identification format
             record_probe_stray_(t_ms, info, lenid);
-            on_response(t_ms);
+            on_response(t_ms, raw, info);
             return;
         }
         // config-plane traffic: the single most important anomaly class.
@@ -800,16 +820,12 @@ private:
         ring_now(t_ms, raw.substr(0, kRingHexBudget));
     }
 
-    void on_request(uint32_t t_ms, const std::string& cid2, const std::string& info) {
-        unsigned long pk;
-        int pack = 0;
-        if (info.size() >= 2 && parse_hex(info.substr(0, 2), pk) && pk <= 4) pack = (int)pk;
-
+    void on_request(uint32_t t_ms, const std::string& cid2, int pack) {
         // cadence bookkeeping
-        if (has_requests_ && t_ms > last_request_start_ms_) {
+        if (has_requests_ && !watchdog_tripped_ && t_ms != last_request_start_ms_) {
             uint32_t dt = t_ms - last_request_start_ms_;
             cadence_ema_ms_ = cadence_ema_ms_ ? (cadence_ema_ms_ * 7 + (int)dt) / 8 : (int)dt;
-            if (last_frame_end_ms_ && t_ms > last_frame_end_ms_) {
+            if (t_ms != last_frame_end_ms_) {
                 GapSample s{t_ms, t_ms - last_frame_end_ms_};
                 record_gap(s);
             }
@@ -830,7 +846,7 @@ private:
 
         // pairing: a new request closes the previous slot as unanswered
         if (open_req_.valid) close_open_slot_unanswered();
-        open_req_ = OpenReq{pack, cid2, t_ms, frame_end_t_ms_, true};
+        open_req_ = OpenReq{pack, cid2, frames_total_, frame_end_t_ms_, true};
 
         if (pack >= 1 && pack <= 4) {
             PackStats& s = packs_[pack];
@@ -839,7 +855,28 @@ private:
         }
     }
 
-    void on_response(uint32_t t_ms) {
+    const char* reply_error_(uint32_t now, const std::string& raw, const std::string& info) const {
+        if (watchdog_tripped_ || now - open_req_.req_end_ms > kReplyWindowMs)
+            return "late telemetry";
+        if (open_req_.disturbed || frames_total_ - open_req_.frame_number != 1)
+            return "intervening traffic";
+        if (raw.compare(0, 8, "8000D500") != 0)
+            return "wrong Link envelope";
+        if (info.find_first_not_of("0123456789ABCDEFabcdef") != std::string::npos)
+            return "non-hex telemetry";
+        // Identify the reply by its counted layout. Zero cell voltages or
+        // real protection flags still constitute a communication response.
+        const bool analog = open_req_.cid2 == "42";
+        if (info.size() != (analog ? 126u : 82u) || info.compare(4, 2, "10") != 0 ||
+            info.compare(analog ? 70 : 38, 2, "06") != 0 ||
+            (!analog && info.compare(56, 2, "0C") != 0))
+            return "wrong telemetry layout";
+        if (info[2] != '0' || info[3] != '0' + open_req_.pack)
+            return "wrong reply pack";
+        return nullptr;
+    }
+
+    void on_response(uint32_t t_ms, const std::string& raw, const std::string& info) {
         if (!open_req_.valid) {
             if (has_requests_) {
                 push_event(EventKind::AnomalyUnpaired, t_ms, 0, "response with no open request");
@@ -847,6 +884,14 @@ private:
                 ring_now(t_ms, "(unpaired resp)");
             }
             last_frame_end_ms_ = frame_end_t_ms_;  // still counts as bus activity
+            return;
+        }
+        if (const char* reason = reply_error_(t_ms, raw, info)) {
+            push_event(EventKind::AnomalyUnpaired, t_ms, open_req_.pack, reason);
+            anomalies_++;
+            ring_now(t_ms, std::string(reason) + " " + raw.substr(0, 18));
+            // Keep the unresolved poll open for the probe guard. A later
+            // reply in this slot cannot qualify as an adjacent clean pair.
             return;
         }
         int pack = open_req_.pack;
@@ -898,6 +943,7 @@ private:
     }
 
     void garble(uint32_t t_ms, size_t len) {
+        open_req_.disturbed = true;
         std::string d = "garbled partial " + std::to_string(len) + "ch";
         push_event(EventKind::AnomalyGarbled, t_ms, 0, d);
         anomalies_++;
@@ -926,7 +972,7 @@ private:
         slots_since_long_gap_ = (s.gap_ms >= kLongGapMs) ? 0 : slots_since_long_gap_ + 1;
         if (s.gap_ms >= kLongGapMs) {
             // quiet-open time of the observed long: resyncs the corridor predictor
-            last_long_open_ms_ = (s.t_ms >= s.gap_ms) ? s.t_ms - s.gap_ms : 0;
+            last_long_open_ms_ = s.t_ms - s.gap_ms;  // uint32_t millis wraps
             long_open_seen_ = true;
         }
     }
@@ -971,7 +1017,14 @@ public:
 private:
     static constexpr size_t kRingHexBudget = 240;
 
-    struct OpenReq { int pack; std::string cid2; uint32_t start_ms; uint32_t req_end_ms; bool valid; };
+    struct OpenReq {
+        int pack;
+        std::string cid2;
+        uint32_t frame_number;
+        uint32_t req_end_ms;
+        bool valid;
+        bool disturbed = false;  // noise or aborted frame between poll and response
+    };
     OpenReq open_req_{0, "", 0, 0, false};
 
     // scanner state

@@ -948,6 +948,16 @@ One hold: 03/4C4C press 1 (19:36:54 UTC) returned "no safe window within 6 s" = 
 
 **Session state (2026-11-12 ~21:00, post-verdict):** all four packs read-verified at target through the corridor (01/02 = 3420, 03/04 = 3430). The CID2-47 short-read question is CLOSED: the four tested shapes drew no response from packs 03/04 — nothing more to try on the live bank (ruling 1); the probe path retires in source (ruling 2, no flash for it — the device keeps the current image for a quiet soak; the retirement rides the next due flash). USB flash procedure amended (ruling 3): no full-chip erase — write over the existing images; list the staged archive and confirm every command path exists before any write. Pi /tmp cleared (ruling 4, archive kept); dongle termination check demoted to only-if-two-ended-resumes. Steady operations: reads on demand only, one frame each through the corridor.
 
+### Link sniffer response attribution and freshness
+
+The Link listener tracks the four slaves on the battery-to-battery bus. The gateway separately polls the master for slots 0–4. A Link response establishes communication only. A pack may answer with zero measurements or with a protection asserted.
+
+- A poll must use version 80, address 00/10/20/30/40/50, CID1 D5, CID2 42 or 44 and one requested slot from 01 through 04. Membership adapts during recovery. An identical third-party request cannot be distinguished from the master's discovery polls.
+- The next frame must be a checksum-valid 8000D500 reply with the matching INFO slot and 16-cell, six-temperature layout. The analog family has 126 INFO characters (B07E). Status has 82 (9052) and a 12-byte extension. The listener checks the family and counts without interpreting the cell readings. Special operations retain their separate response handling.
+- Allow 350 ms from the end of the poll through the reply terminator. December captures showed up to 162 ms. Intervening frames, partial frames, stray bytes, late answers and mismatches cannot earn a clean exchange or clear a mute. A valid reply to a fresh poll is required to recover.
+- Three missed polls still latch a pack mute. If the master stops polling an individual pack, its responding flag expires after 15 seconds without inventing a mute. Active rotation in the sampled December captures showed gaps up to 6.29 seconds per pack.
+- More than two seconds without a valid poll after cadence has started trips the slot watchdog. All responding flags clear and old requests and gap predictions are discarded. A new valid request clears the watchdog. Each pack must still answer separately.
+
 ### Online Resources
 - [Pylontech CAN V1.2 vs V1.3](https://www.setfirelabs.com/energy-monitoring/pylontech-battery-can-comms-v1-2-vs-v1-3)
 - [EPever B-Series Modbus Specification](https://www.developpez.net/forums/attachments/p196506d1451307310/systemes/autres-systemes/automation/probleme-com-modbus-pl7-pro/controllerprotocolv2.3.pdf/)
