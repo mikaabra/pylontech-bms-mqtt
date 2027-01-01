@@ -379,7 +379,45 @@ static void test_can_limits() {
     g_pub_total = 0;
 }
 
+static void test_group_expiry() {
+    PylontechCAN can("can/test",5,"can/test/status");
+    g_ms = UINT32_MAX - 10000;
+    reset_capture();
+    auto poll = [&]() {
+        can.handle_0x359({0,0,0,0,5,0,0,0});
+        can.handle_0x35C({0xc0});
+        can.publish_diagnostics();
+        can.check_stale();
+    };
+    poll();
+    check(seen_topic_payload("/fresh/359","online") && seen_topic_payload("/fresh/35c","online"),
+          "alarm and charge groups valid");
+    reset_capture();
+    for (int i = 0; i < 2; ++i) {
+        g_ms += 31000;
+        can.handle_0x355({52,0,99,0});
+        can.handle_0x370({255,127,255,127,0,0,0,0});
+        can.publish_diagnostics();
+        can.check_stale();
+        check(seen_topic_payload("/fresh/355","online") && seen_topic_payload("/fresh/359","offline")
+              && seen_topic_payload("/fresh/35c","offline") && seen_topic_payload("/fresh/370_cells","offline")
+              && !seen_topic("/can/module_count") && !seen_topic("/can/charge_enabled"),
+              "SOC cannot keep stale alarm/enable data alive across rollover");
+        reset_capture();
+    }
+    poll();
+    check(seen_topic_payload("/can/module_count","5") && seen_topic_payload("/can/charge_enabled","1")
+          && seen_topic_payload("/fresh/359","online"), "unchanged alarm and enable groups recover");
+    reset_capture();
+    g_ms += 31000;
+    can.handle_0x370({255,127,255,127,0,0,0,0});
+    can.check_stale();
+    check(seen_topic_payload("/status","offline"), "invalid 370 cannot keep channel alive");
+    reset_capture();
+}
+
 int main() {
+    test_group_expiry();
     test_can_limits();
     test_can_flags();
     test_alarm_update_retries_after_refusal();

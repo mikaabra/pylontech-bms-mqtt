@@ -86,7 +86,7 @@ inline bool rs485_verify_checksum(const std::string& response) {
 }
 
 // Validate basic RS485 response structure
-inline std::string rs485_validate_response(const std::string& response, int expected_addr) {
+inline std::string rs485_validate_response(const std::string& response, int expected_addr, int expected_pack = -1) {
     char msg[64];
     if (response.length() < 18 || response.substr(7, 2) != "00") {
         snprintf(msg, sizeof(msg), "error code=%s len=%d",
@@ -105,6 +105,19 @@ inline std::string rs485_validate_response(const std::string& response, int expe
     if (!rs485_verify_checksum(response)) {
         return std::string("checksum mismatch");
     }
+    if (response.compare(0, 3, "~20") != 0 || response.back() != '\r' || response.substr(5, 2) != "46")
+        return "unexpected gateway envelope";
+    if (response.find_first_not_of("0123456789ABCDEFabcdef", 1) != response.size() - 1)
+        return "invalid envelope hex";
+    unsigned long lenid;
+    if (!parse_hex(response.substr(9, 4), lenid) || (lenid & 0xFFF) != response.size() - 18 ||
+        (lenid & 1) || ((lenid + (lenid >> 4) + (lenid >> 8) + (lenid >> 12)) & 15))
+        return "bad LENID";
+    // The address identifies the gateway's peer. INFO[1] identifies the pack.
+    unsigned long pack;
+    if (expected_pack >= 0 && (response.size() < 22 || !parse_hex(response.substr(15, 2), pack) ||
+                              pack != static_cast<unsigned long>(expected_pack)))
+        return "unexpected pack";
     return "";
 }
 
@@ -349,6 +362,16 @@ inline Rs485AnalogResult rs485_parse_analog_info(const std::string& data, Batter
     out.total_ah = temp_total_ah;
     out.cycles = temp_cycles;
     return r;
+}
+
+// Production profile. Keep the general INFO reader separate from the
+// 16S/6T gateway contract. Zero remaining capacity is a real empty pack.
+inline bool gateway_analog_valid(const Rs485AnalogResult& r, const BatteryData& b) {
+    if (r.status != Rs485AnalogStatus::Ok || r.num_cells != 16 || r.num_temps != 6 ||
+        b.total_ah <= 0 || b.remain_ah > b.total_ah || b.voltage <= 0.1f || b.voltage > 100.0f) return false;
+    for (float v : b.cell_voltages) if (v <= 0.1f || v > 5.0f) return false;
+    for (float t : b.cell_temps) if (t <= -40.0f || t >= 100.0f) return false;
+    return true;
 }
 
 // Shoto BMS073-H17-BL08-16S-en-US.xml, teleSignal_Group / Ext_Bit.

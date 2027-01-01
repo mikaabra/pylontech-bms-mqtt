@@ -24,6 +24,7 @@ esphome:
     - ../../shared/esphome/hysteresis.h
     - ../../shared/esphome/availability.h
     - ../../shared/esphome/breadcrumbs.h
+    - includes/gateway_freshness.h
     - includes/pylontech_protocol.h
     - includes/pylontech_can.h
     - includes/pylontech_rs485.h
@@ -225,10 +226,14 @@ interval:
             if (!id(discovery_started)) {
               id(discovery_started) = true;
               ESP_LOGI("mqtt", "Publishing discovery...");
-              // once per connection: state resets (including the discovery
-              // cursor) only; publishing lives in the resumable stream below
+              // Reset the discovery cursors once per connection.
               ((PylontechCAN*)id(pylontech_can))->on_mqtt_connect();
               ((PylontechRS485*)id(pylontech_rs485))->on_mqtt_connect();
+              // Replace retained group stamps from a previous boot before discovery.
+              // Give these up to 18 sends their own tick on the 29-slot queue.
+              ((PylontechCAN*)id(pylontech_can))->check_stale();
+              ((PylontechRS485*)id(pylontech_rs485))->check_stale();
+              return;
             }
             if (!id(discovery_published)) {
               PublishBudget budget(20);

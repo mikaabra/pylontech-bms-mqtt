@@ -254,7 +254,7 @@ static void test_gateway_alarm_frames() {
     for (size_t pack = 0; pack < 5; ++pack) {
         const auto& frame = replies[pack];
         check(frame.size() == 100 && frame.starts_with("~200246009052") &&
-              rs485_validate_response(frame, 2).empty(), "direct gateway frame");
+              rs485_validate_response(frame, 2, pack).empty(), "direct gateway frame");
         auto info = frame.substr(13, frame.size() - 18);
         check(info[3] == static_cast<char>('0' + pack) && rs485_parse_alarm_info(info, out) &&
               out.alarm_info == info, "gateway identity and INFO round trip");

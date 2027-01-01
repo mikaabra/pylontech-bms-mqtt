@@ -273,7 +273,7 @@ The [vendor XML](../BMS073-H17-BL08-16S-en-US.xml) defines three `GB_Byte` block
 2. Temperature count, one status per temperature, then current status and pack voltage status.
 3. Extension count `0C`. The XML specifies `ByteNumAdjust = -1`, leaving 11 extension bytes and a separate mode byte. A 16-cell, six-temperature reply contains 41 INFO bytes.
 
-Let `status_pos` be the ASCII hex position of the current status. Extension byte `i` begins at `status_pos + 6 + 2*i`. The v2 parser validates the whole INFO field before committing. It accepts 1–16 cells, up to six temperature statuses and the exact 12-byte tail. Short, malformed or unsupported layouts count as poll failures. The previous good result remains through isolated failures. The existing ten-failure poll alarm still marks the data stale.
+Let `status_pos` be the ASCII hex position of the current status. Extension byte `i` begins at `status_pos + 6 + 2*i`. The v2 parser validates the whole INFO field before committing. It accepts 1–16 cells, up to six temperature statuses and the exact 12-byte tail. Short, malformed or unsupported layouts count as poll failures. The previous good result remains through isolated failures. The gateway requires 16 cells and six temperature statuses. Alarm availability expires independently of the ten-failure poll alarm.
 
 | Extension byte | Bits in ascending order | Interpretation |
 |---|---|---|
@@ -305,6 +305,24 @@ Passive Link evidence from two samples of checksum-valid replies paired to same-
 | Dec 6–14 archive | 338,969 | 19,517 balancing replies. All 76 replies containing cell code 02 had byte 1 = `01`, byte 4 = `00` and diagnostic bytes `00 00` |
 
 Run `python3 firmware/deye-site-v2/esphome/tests/test_bms073_vendor.py` from the repository root to compare the names, severities and bit positions with the XML. The [decoder tests](../firmware/deye-site-v2/esphome/tests/test_rs485_info_decode.cpp) preserve example Link frames and all five direct gateway replies from the first sweep after the update. Rare flags have XML and synthetic coverage only. No fault was induced.
+
+#### Gateway freshness and identity (review branch, pre-deployment)
+
+For both poll types the gateway checks the 20/46 response envelope, address, success code, hex encoding, checksum, LENID length and nibble check, and the zero-based pack ID at INFO byte 1. The five captured direct 0x44 replies below demonstrate alarm identity. The analog 0x42 handler uses the same ID convention, tested with synthetic replies. Confirm it on all five packs at rollout. The response success code does not echo the original command. The handler also checks the expected layout.
+
+For this installation, a usable 0x42 has 16 cells, six temperatures, positive total capacity and remaining capacity no higher than total. Zero remaining capacity is allowed. A decoded snapshot with an unusable cell, pack voltage or capacity invalidates the pack's analog data immediately. A timeout, bad checksum or misaddressed reply cannot renew freshness. Freshness refers to receiving a valid reply. It cannot prove the master has updated the measurements in its own cache.
+
+| Source | Last valid sample age allowed | Availability check |
+|---|---:|---:|
+| Each pack's analog data | 90 s | 10 s |
+| Each pack's alarms | 75 s | 10 s |
+| Each CAN family (351, 355, 359, 35C, 370 cells, 370 temperatures) | 30 s | 5 s |
+
+The pack thresholds allow for roughly 52 s per analog rotation and 32 s per alarm sweep. A missed analog turn can cause a brief availability gap. A single missed alarm sweep normally stays within the allowance. Each stack group requires all configured contributors. The two retained coverage counts track valid data sources, independent of MQTT queue progress. A missing pack cannot turn the stack alarm list into an all-clear. The ten-strike poll alarms and coverage counts stay visible as long as the gateway is online.
+
+HA discovery uses the device last will plus the source status for data entities. The old channel status topics remain available to other subscribers. On cold start and after expiry, the gateway queues a fresh group before announcing it online. Numeric snapshots bypass the normal heartbeat slots for this first send. Later heartbeats remain spread. Retained status changes retry on refusal and repeat at 30 s intervals on the service ticks. A successful enqueue still does not guarantee broker delivery. During a reboot, HA may see previous retained flags between MQTT birth and the first connected 3 s tick. The first tick refreshes the flags before starting discovery on the next tick.
+
+Before accepting the deployment, check both coverage counts reach five, all 18 group statuses are online, five raw alarm replies match their slots, and all poll alarms are off. Verify CAN limits, module count and summary, HA availability, queue refusals and uptime through at least one five-minute heartbeat. Keep induced failures on the host.
 
 #### Direct gateway verification
 
