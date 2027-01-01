@@ -91,7 +91,7 @@ static std::string poll_req(int pack, const char* cid2) {
 
 static void slot(BmsLinkCore& c, uint32_t& t, int pack) {
     send(c, poll_req(pack, "42"), t);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(c, link_reply(pack), t + 15);
     t += 624;
 }
 
@@ -144,7 +144,7 @@ static void test_fire_window() {
     c.set_ack_waiter(&w);
 
     send(c, poll_req(1, "42"), 1000);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 1015);
+    send(c, link_reply(1), 1015);
 
     check(w.request(0x01, 0x4C, 3420, 1030), "arm accepted");
     w.tick(1070);  // 55 ms silence
@@ -180,7 +180,7 @@ static void test_verdict_before_next_poll() {
     using S = WriteController::Status;
 
     send(c, poll_req(2, "42"), 1000);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 1015);      // last RX
+    send(c, link_reply(2), 1015);      // last RX
     check(w.request(0x02, 0x4C, 3420, 1030), "arm accepted");
     w.tick(1245);   // 230 ms: firing near the window TOP
     check(bus.tx_log.size() == 1, "fired near the window top");
@@ -194,7 +194,7 @@ static void test_verdict_before_next_poll() {
     // the master's next poll arrives at +436 after the last RX: AFTER the
     // verdict. It is just traffic; it must not change the outcome.
     send(c, poll_req(2, "42"), 1451);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 1466);
+    send(c, link_reply(2), 1466);
     check(w.status() == S::NoAck, "verdict holds after the next poll lands");
     check(w.collision_count() == 0, "post-verdict traffic never counted as collision");
     check(w.tx_count() == 1, "one frame per press, no retry exists");
@@ -240,7 +240,7 @@ static void test_press_in_flight_ignored() {
     c.set_ack_waiter(&w);
 
     send(c, poll_req(1, "42"), 1000);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 1015);
+    send(c, link_reply(1), 1015);
     check(w.request(0x01, 0x4C, 3420, 1030), "first arm accepted");
     w.tick(1180);
     check(bus.tx_log.size() == 1, "first frame sent");
@@ -394,7 +394,7 @@ static void test_cooldown_only_gate() {
     uint32_t pairs[] = {2000, 2624, 3248, 3872, 4496};
     for (uint32_t p : pairs) {
         send(c, poll_req(1, "42"), p);
-        send(c, std::string(REAL_42_RESPONSE) + "\r", p + 15);
+        send(c, link_reply(1), p + 15);
         w.tick(p + 215);   // 200 ms after the fresh pair: window open
         check(bus.tx_log.size() == 1,
               "cooldown holds with the window open and a clean pair");
@@ -404,7 +404,7 @@ static void test_cooldown_only_gate() {
     // cooldown ends at 1180 + 4000 = 5180; the NEXT open window fires once
     uint32_t p = 5120;
     send(c, poll_req(1, "42"), p);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", p + 15);
+    send(c, link_reply(1), p + 15);
     w.tick(p + 215);   // 4155 ms since TX, 200 ms window: fires
     check(bus.tx_log.size() == 2, "fires once the cooldown elapsed");
     w.tick(p + 370);   // verdict deadline (155 ms)
@@ -444,7 +444,7 @@ static void test_long_uptime_latches() {
     // bus re-wired on device time afterwards
     uint32_t t2 = 30u * 24u * 3600u * 1000u + 1000;
     send(c, poll_req(3, "42"), t2);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t2 + 15);
+    send(c, link_reply(3), t2 + 15);
     send(c, std::string(REAL_ACK) + "\r", t2 + 500);  // stray ack, 30 days after our frame
     ev = c.drain_events();
     check(has_event(ev, EventKind::AnomalyAck),
@@ -502,10 +502,16 @@ static void test_clean_pair_only_gate() {
     }
     check(w.status() == WriteController::Status::Armed, "still armed through the holds");
 
+    // A reply from pack 4 to the pack 2 poll is no authorization to send,
+    // even though its checksum is valid and the cooldown has elapsed.
+    send(c, link_reply(4), 5350);
+    w.tick(5510);
+    check(gate_w.need_clean_slot && bus.tx_log.size()==1, "wrong pack cannot release shared TX gate");
+
     // the first ANSWERED pair after our TX clears the latch; next open
     // window fires exactly once
     send(c, poll_req(3, "42"), 5744);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 5744 + 15);
+    send(c, link_reply(3), 5744 + 15);
     w.tick(5960);   // window open (201 ms), clean pair now observed
     check(bus.tx_log.size() == 2, "fires after the first clean pair");
     w.tick(6115);
@@ -525,7 +531,7 @@ static void test_collision_detected() {
     check(w.request(0x01, 0x4C, 3420, 1040), "arm accepted");
     w.tick(1180);   // TX
     send(c, poll_req(1, "42"), 1250);   // master poll inside the verdict window
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 1265);
+    send(c, link_reply(1), 1265);
     w.tick(1340);   // deadline with traffic before it
     check(w.status() == WriteController::Status::Collision, "terminal Collision on the first attempt");
     check(w.collision_count() == 1, "first-attempt collision counted");
@@ -669,7 +675,7 @@ static void test_millis_wraparound() {
     c.set_ack_waiter(&w);
 
     send(c, poll_req(1, "42"), 0xFFFFFF00u);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 0xFFFFFF15u);
+    send(c, link_reply(1), 0xFFFFFF15u);
     check(w.request(0x01, 0x4C, 3420, 0xFFFFFF20u), "arm accepted before the wrap");
     w.tick(0xFFFFFFC0u);  // 171 ms window: fires 64 ms before the wrap
     check(bus.tx_log.size() == 1, "fired before the wrap");

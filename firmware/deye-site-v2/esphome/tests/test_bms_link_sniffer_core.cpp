@@ -81,31 +81,22 @@ static void test_lenid4() {
 
 static void test_real_frames_parse_clean() {
     BmsLinkCore c;
-    // request -> real captured 42/44 responses must classify with zero
-    // anomalies: standalone session polled pack 00 (INFO "00")
-    std::string req42 = poll_req(0, "42");
-    send(c, req42, 100);
+    // Standalone pack 00 is a genuine vendor capture but cannot supply
+    // master cadence or release the shared clean-pair requirement.
     send(c, std::string(REAL_42_RESPONSE) + "\r", 115);
-    std::string req44 = poll_req(0, "44");
-    send(c, req44, 700);
     send(c, std::string(REAL_44_RESPONSE) + "\r", 715);
-
-    auto ev = c.drain_events();
-    for (const auto& e : ev)
-        if (e.kind != EventKind::FrameOk) {
-            failures++;
-            printf("FAIL: real frames produced anomaly: %s\n", e.detail.c_str());
-        }
-    check(c.frames_total() == 4, "4 frames counted");
-    check(c.anomalies_total() == 0, "no anomalies on real frames");
-    check(c.checksum_errors() == 0, "no checksum errors on real frames");
+    check(c.frames_total() == 2 && !c.checksum_errors(), "standalone checksums");
+    check(!c.anomalies_total() && !c.pairs_total(), "attach mid-slot without credit");
+    send(c, poll_req(0, "42"), 900);
+    send(c, std::string(REAL_42_RESPONSE) + "\r", 915);
+    check(!c.bus_established(920) && !c.pairs_total(), "standalone poll cannot establish Link cadence");
 }
 
 static void test_pairing_latency_mute() {
     BmsLinkCore c;
     // normal cycle for pack 3: request 100ms batch, response 15 ms later
     send(c, poll_req(3, "42"), 1000);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 1015);
+    send(c, link_reply(3), 1015);
     check(c.pack(3).responses == 1, "pack3 response attributed");
     check(c.pack(3).last_latency_ms == 15, "pack3 latency 15 ms");
     check(c.pack(3).responding, "pack3 responding after first answer");
@@ -124,7 +115,7 @@ static void test_pairing_latency_mute() {
 
     // recovery: next answered poll
     send(c, poll_req(3, "42"), 4120);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 4135);
+    send(c, link_reply(3), 4135);
     ev = c.drain_events();
     check(has_event(ev, EventKind::PackRecover, 3), "pack3 recovered on answer");
     check(c.pack(3).responding, "pack3 responding again");
@@ -138,7 +129,7 @@ static void test_cadence_gaps_rate() {
     uint32_t t = 1000;
     for (int i = 0; i < 8; i++) {
         send(c, poll_req(1 + (i % 4), "42"), t);
-        send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+        send(c, link_reply(1 + (i % 4)), t + 15);
         t += 624;
     }
     check(c.cadence_ema_ms() > 600 && c.cadence_ema_ms() < 650, "cadence EMA ~624");
@@ -150,7 +141,7 @@ static void test_cadence_gaps_rate() {
     for (int i = 0; i < 8; i++) {
         t += 1250;
         send(c, poll_req(2, "42"), t);
-        send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+        send(c, link_reply(2), t + 15);
     }
     t += 10000;  // 8 frames over 20 s -> 0.4/s
     float r2 = c.take_rate_per_s(t);
@@ -165,7 +156,7 @@ static void test_config_traffic_anomaly() {
     // the executed in-stack write frame appearing on the Link bus is the
     // exact scenario this device exists to catch
     send(c, poll_req(1, "42"), 1000);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 1015);
+    send(c, link_reply(1), 1015);
     uint32_t before = c.anomalies_total();
     send(c, std::string(REAL_WRITE_INSTACK) + "\r", 1900);
     auto ev = c.drain_events();
@@ -234,7 +225,7 @@ static void test_noise_and_resync() {
     check(c.noise_bytes_total() == 5, "all noise bytes counted");
     // then a real frame after the noise: scanner resyncs on SOI
     send(c, poll_req(1, "42"), 1200);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 1215);
+    send(c, link_reply(1), 1215);
     check(c.frames_total() == 2, "resync: clean frames still parse");
     check(c.anomalies_total() == 1, "only the noise anomaly");
 }
@@ -249,7 +240,7 @@ static void test_embedded_soi_garble() {
     auto ev = c.drain_events();
     check(has_event(ev, EventKind::AnomalyGarbled), "embedded SOI garbles prior partial");
     check(c.frames_total() == 1, "second frame still parsed");
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 1015);
+    send(c, link_reply(1), 1015);
     check(c.pack(1).responses == 1, "pairing survives garble");
 }
 
@@ -273,7 +264,7 @@ static void test_bare_ack_and_unpaired() {
 
     // unpaired response after traffic established
     send(c, poll_req(2, "42"), 2000);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", 2015);
+    send(c, link_reply(2), 2015);
     c.drain_events();
     send(c, std::string(REAL_44_RESPONSE) + "\r", 2600);
     ev = c.drain_events();
@@ -285,7 +276,7 @@ static void test_watchdog() {
     uint32_t t = 1000;
     for (int i = 0; i < 3; i++) {
         send(c, poll_req(2, "42"), t);
-        send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+        send(c, link_reply(2), t + 15);
         t += 624;
     }
     // silence: watchdog trips only after kWatchdogTripMs without requests.
@@ -345,10 +336,10 @@ static void test_incident_freeze() {
     BmsLinkCore c;
     uint32_t t = 1000;
     send(c, poll_req(2, "42"), t);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(c, link_reply(2), t + 15);
     t += 624;
     send(c, poll_req(2, "42"), t);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(c, link_reply(2), t + 15);
     std::string context = c.dump_bounded();
     check(context.find("42 p2") != std::string::npos,
           "normal pair recorded as a compact context entry");
@@ -370,7 +361,7 @@ static void test_incident_freeze() {
     // recovery re-opens recording immediately (new traffic lands in the arc)
     uint32_t rec = last + 3000;
     send(c, poll_req(2, "42"), rec);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", rec + 15);
+    send(c, link_reply(2), rec + 15);
     check(!c.ring_frozen(), "recovery re-opened the ring");
     auto ev = c.drain_events();
     check(has_event(ev, EventKind::WatchdogRecover), "recovery event emitted");
@@ -390,14 +381,14 @@ static void test_retrip_cancels_release() {
     uint32_t t = 1000;
     for (int i = 0; i < 3; i++) {
         send(c, poll_req(2, "42"), t);
-        send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+        send(c, link_reply(2), t + 15);
         t += 624;
     }
     c.tick(t - 624 + 2100);   // watchdog trip -> freeze
     check(c.ring_frozen(), "frozen on first trip");
     uint32_t rec = t - 624 + 3000;
     send(c, poll_req(2, "42"), rec);   // recovery re-opens
-    send(c, std::string(REAL_42_RESPONSE) + "\r", rec + 15);
+    send(c, link_reply(2), rec + 15);
     check(!c.ring_frozen(), "re-opened by recovery");
     c.tick(rec + 15 + 3000);  // still inside the 5 s release delay
     // bus dies again: new trip cancels the release and re-freezes
@@ -412,7 +403,7 @@ static void test_mute_freezes() {
     BmsLinkCore c;
     uint32_t t = 1000;
     send(c, poll_req(3, "42"), t);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(c, link_reply(3), t + 15);
     t += 624;
     for (int i = 0; i < 3; i++) {  // 3 unanswered polls of pack 3
         send(c, poll_req(3, "42"), t);
@@ -429,7 +420,7 @@ static void test_mute_freezes() {
     // pack answers again: ring re-opens, release publish follows
     uint32_t t2 = t + 100;
     send(c, poll_req(3, "42"), t2);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t2 + 15);
+    send(c, link_reply(3), t2 + 15);
     check(!c.ring_frozen(), "mute recovery re-opened the ring");
     c.tick(t2 + 15 + kReleaseDelayTick());
     ev = c.drain_events();
@@ -444,7 +435,7 @@ static void test_partial_release_two_mutes() {
     BmsLinkCore c;
     uint32_t t = 1000;
     send(c, poll_req(1, "42"), t);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(c, link_reply(1), t + 15);
     t += 624;
     for (int i = 0; i < 3; i++) {  // three unanswered pack-1 polls
         send(c, poll_req(1, "42"), t);
@@ -466,7 +457,7 @@ static void test_partial_release_two_mutes() {
     check(c.ring_frozen(), "still frozen with both muted");
 
     // pack 1 ANSWERS: partial recovery - the window must hold
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(c, link_reply(1), t + 15);
     check(!c.pack(1).muting, "pack1 recovered");
     auto ev = c.drain_events();
     check(has_event(ev, EventKind::PackRecover, 1), "pack1 recovery event emitted");
@@ -479,7 +470,7 @@ static void test_partial_release_two_mutes() {
     // pack 2 answers: the last trigger clears -> re-open + release
     uint32_t t2 = t + 624;
     send(c, poll_req(2, "42"), t2);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t2 + 15);
+    send(c, link_reply(2), t2 + 15);
     check(!c.ring_frozen(), "all clear: ring re-opened");
     ev = c.drain_events();
     check(has_event(ev, EventKind::PackRecover, 2), "pack2 recovery event emitted");
@@ -495,7 +486,7 @@ static void test_watchdog_clear_with_mute_holds() {
     BmsLinkCore c;
     uint32_t t = 1000;
     send(c, poll_req(3, "42"), t);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(c, link_reply(3), t + 15);
     t += 624;
     for (int i = 0; i < 3; i++) {  // pack 3 goes mute
         send(c, poll_req(3, "42"), t);
@@ -512,7 +503,7 @@ static void test_watchdog_clear_with_mute_holds() {
     // the master returns but only pack 1 answers: watchdog clears, pack 3 stays mute
     uint32_t rec = t + 2600;
     send(c, poll_req(1, "42"), rec);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", rec + 15);
+    send(c, link_reply(1), rec + 15);
     check(!c.watchdog_tripped(), "watchdog clear");
     check(c.pack(3).muting, "pack3 STILL muting");
     auto ev = c.drain_events();
@@ -525,22 +516,19 @@ static void test_watchdog_clear_with_mute_holds() {
     // pack 3 finally answers: the last trigger clears -> release
     uint32_t t3 = rec + 624;
     send(c, poll_req(3, "42"), t3);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t3 + 15);
+    send(c, link_reply(3), t3 + 15);
     check(!c.ring_frozen(), "all clear: ring re-opened");
     c.tick(t3 + 15 + kReleaseDelayTick());
     ev = c.drain_events();
     check(has_event(ev, EventKind::RingReleased), "released after the last trigger cleared");
 }
 
-// Round 5 oracle gap (reviewer mutation): the watchdog clause in
-// any_incident_active() had no oracle. A muted pack answering LATE while
-// the watchdog is still tripped: the PackRecover event fires, but the
-// window must stay frozen until a request clears the watchdog too.
+// A delayed reply cannot recover a muted pack or release the frozen ring.
 static void test_late_answer_while_watchdog_tripped() {
     BmsLinkCore c;
     uint32_t t = 1000;
     send(c, poll_req(3, "42"), t);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(c, link_reply(3), t + 15);
     t += 624;
     for (int i = 0; i < 3; i++) {  // pack 3 goes mute
         send(c, poll_req(3, "42"), t);
@@ -555,26 +543,22 @@ static void test_late_answer_while_watchdog_tripped() {
     // silence: the watchdog trips ON TOP of the live mute
     c.tick(t + 2100);
     check(c.watchdog_tripped(), "watchdog tripped over the mute");
-    // pack 3 answers LATE - after the trip, to the still-open request:
-    // the recovery event fires, but the watchdog still holds the window
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 2200);
-    check(!c.pack(3).muting, "pack3 answered");
+    send(c, link_reply(3), t + 2200);
     auto ev = c.drain_events();
-    check(has_event(ev, EventKind::PackRecover, 3), "PackRecover event emitted");
-    check(c.watchdog_tripped(), "watchdog STILL tripped - no request seen");
-    check(c.ring_frozen(), "window HELD: pack recovered but the watchdog is live");
-    c.tick(t + 2200 + kReleaseDelayTick() + 1000);
-    ev = c.drain_events();
-    check(!has_event(ev, EventKind::RingReleased), "no release while the watchdog holds");
+    check(c.pack(3).muting && !c.pack(3).responding, "late answer cannot recover pack");
+    check(!has_event(ev, EventKind::PackRecover, 3) && has_event(ev, EventKind::AnomalyUnpaired),
+          "no recovery credit after timeout");
+    check(c.watchdog_tripped() && c.ring_frozen(), "watchdog keeps incident active");
+    c.tick(t + 8000);
+    check(!has_event(c.drain_events(), EventKind::RingReleased), "no release while watchdog holds");
     check(c.dump_bounded() == frozen, "pre-incident context intact");
-    // a request returns: watchdog recovers, every trigger clear -> release
-    uint32_t t3 = t + 2600;
-    send(c, poll_req(1, "42"), t3);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t3 + 15);
-    check(!c.ring_frozen(), "all clear: ring re-opened");
-    c.tick(t3 + 15 + kReleaseDelayTick());
-    ev = c.drain_events();
-    check(has_event(ev, EventKind::RingReleased), "released once the watchdog cleared");
+    send(c, poll_req(3, "42"), t + 8100);
+    check(!c.watchdog_tripped() && c.ring_frozen(), "request alone cannot recover pack");
+    send(c, link_reply(3), t + 8115);
+    check(!c.ring_frozen() && c.pack(3).responding, "matching fresh answer recovers pack");
+    check(has_event(c.drain_events(), EventKind::PackRecover, 3), "valid recovery event");
+    c.tick(t + 8115 + kReleaseDelayTick());
+    check(has_event(c.drain_events(), EventKind::RingReleased), "incident window released");
 }
 
 static void test_publish_text_is_ascii() {
@@ -612,7 +596,7 @@ static void test_gap_report() {
     uint32_t t = 1000;
     for (int i = 0; i < 5; i++) {
         send(c, poll_req(1 + (i % 4), "42"), t);
-        send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+        send(c, link_reply(1 + (i % 4)), t + 15);
         t += (i == 3) ? 1000 : 624;
     }
     std::string rep = c.gap_report();
@@ -623,12 +607,106 @@ static void test_gap_report() {
     check(rep.find("gaps=609,609,609,985") != std::string::npos,
           "gap report sequence oldest->newest");
     send(c, poll_req(2, "42"), t);
-    send(c, std::string(REAL_42_RESPONSE) + "\r", t + 15);
+    send(c, link_reply(2), t + 15);
     std::string rep6 = c.gap_report();
     check(rep6.substr(0, 3) == "n=5", "gap report count grows");
 }
 
+static void test_response_identity() {
+    auto changed = [](std::string frame, size_t pos, const char* text) {
+        frame.replace(pos, std::strlen(text), text);
+        return link_test_frame(frame.substr(1, frame.size() - 6));
+    };
+    for (bool alarm : {false,true}) {
+        auto good = link_reply(2, alarm);
+        for (auto bad : {link_reply(3, alarm), link_reply(2, !alarm), changed(good,1,"20"),
+                         changed(good,3,"10"), changed(good,5,"46"), changed(good,17,"0F"),
+                         changed(good,alarm ? 51 : 83,"05"), changed(good,20,"G")}) {
+            BmsLinkCore c;
+            send(c, poll_req(2, alarm ? "44" : "42"), 1000);
+            send(c, bad, 1015);
+            check(!c.pairs_total() && !c.pack(2).responding && !c.pack(3).responding &&
+                  c.pack(2).unanswered == 1 && !c.checksum_errors() &&
+                  has_event(c.drain_events(),EventKind::AnomalyUnpaired),
+                  "wrong identity or layout never earns a clean exchange");
+            send(c, good, 1100);
+            check(!c.pairs_total(), "an intervening response spoils adjacency");
+            send(c, poll_req(2, alarm ? "44" : "42"), 1624);
+            send(c, good, 1639);
+            check(c.pairs_total() == 1 && c.pack(2).responding, "new valid exchange recovers");
+        }
+    }
+    for (auto stray : {"noise", "~partial", "~0000\r"}) {
+        BmsLinkCore dirty;
+        send(dirty,poll_req(1,"42"),1000);
+        send(dirty,stray,1010);
+        send(dirty,link_reply(1),1020);
+        check(!dirty.pairs_total() && !dirty.pack(1).responding, "intervening traffic blocks credit");
+        send(dirty,poll_req(1,"42"),1624);
+        send(dirty,link_reply(1),1639);
+        check(dirty.pairs_total()==1, "next clean poll clears interference");
+    }
+    for (char mode = '0'; mode <= '5'; mode++) {
+        BmsLinkCore c;
+        auto req = poll_req(4,"44");
+        req[3] = mode;
+        send(c,link_test_frame(req.substr(1,req.size()-6)),1000);
+        send(c,link_reply(4,true),1015);
+        check(c.pairs_total()==1 && c.pack(4).responding, "all observed membership modes");
+    }
+    BmsLinkCore c;
+    for (const auto& req : {poll_req(5,"42"), changed(poll_req(1,"42"),3,"51"),
+                            changed(poll_req(1,"44"),5,"46"), link_test_frame("8050D542C0040101")})
+        send(c,req,1000);
+    check(!c.bus_established(1020) && !c.pack(1).polls, "malformed polls cannot supply cadence");
+    send(c,poll_req(1,"44"),2000);
+    send(c,changed(link_reply(1,true),69,"0B"),2015);
+    check(!c.pairs_total(),"wrong alarm extension length");
+    send(c,poll_req(1,"42"),3000);
+    send(c,link_reply(1),3351);
+    check(!c.pairs_total(),"late reply before watchdog rejected");
+    send(c,poll_req(1,"42"),4000);
+    send(c,link_reply(1),4350);
+    check(c.pairs_total()==1,"reply deadline inclusive");
+}
+
+static void test_response_expiry() {
+    BmsLinkCore c;
+    const uint32_t base = 0xfffffff1u;
+    send(c,poll_req(1,"42"),base);
+    send(c,link_reply(1),base+15);
+    check(c.pack(1).responding && c.pack(1).last_response_ms==0, "reply exactly at rollover");
+    for (uint32_t t=500; t<=15000; t+=500) {
+        send(c,poll_req(2,"42"),t);
+        send(c,link_reply(2),t);
+        c.tick(t);
+    }
+    check(c.pack(1).responding, "age limit inclusive");
+    c.tick(15001);
+    check(!c.pack(1).responding && !c.pack(1).muting && !c.ring_frozen() &&
+          c.pack(2).responding && !c.watchdog_tripped(), "omitted pack ages independently");
+    c.tick(17001);
+    check(c.watchdog_tripped() && !c.pack(2).responding && !c.pack(2).muting,
+          "master silence drops live flags without false PackMute");
+    send(c,poll_req(1,"44"),18000);
+    check(!c.pack(1).responding && !c.pack(2).responding, "resume poll does not revive cached flags");
+    send(c,link_reply(1,true),18015);
+    check(c.pack(1).responding && !c.pack(2).responding, "only matching pack online");
+    check(!c.pre_long_quiet(15000 + 2511 - 680, 18015), "watchdog gap cannot anchor a read");
+
+    BmsLinkCore wrap;
+    const uint32_t end = UINT32_MAX - 500;
+    send(wrap,poll_req(1,"42"),end-15);
+    send(wrap,link_reply(1),end);
+    send(wrap,poll_req(2,"42"),end+1100);
+    check(wrap.pre_long_quiet(end+2511-680,end+2000), "real long gap spans rollover");
+    wrap.tick(end+3200);
+    check(!wrap.pre_long_quiet(end+2511-680,end+3200), "trip clears existing prediction");
+}
+
 int main() {
+    test_response_identity();
+    test_response_expiry();
     test_lenid4();
     test_real_frames_parse_clean();
     test_pairing_latency_mute();
