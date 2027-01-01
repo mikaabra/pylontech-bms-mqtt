@@ -1,0 +1,24 @@
+[Unit]
+Description=Save boot and filesystem recovery evidence for the recorder Pi
+After=local-fs.target systemd-journal-flush.service
+Before=pi-uptime.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StateDirectory=pi-boot-evidence
+StateDirectoryMode=0700
+RuntimeDirectory=pi-boot-evidence
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 -IB /opt/bms-recorder/boot_evidence.py start
+ExecStop=/usr/bin/python3 -IB /opt/bms-recorder/boot_evidence.py stop
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
