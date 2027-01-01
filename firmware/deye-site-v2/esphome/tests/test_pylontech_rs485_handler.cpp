@@ -360,7 +360,53 @@ static void test_five_pack_boot() {
     reset_capture();
 }
 
+static void test_analog_wire_diagnostics() {
+    TH th;
+    reset_capture();
+    auto expect = [](const char* verdict, const std::string& bytes) {
+        std::string expected = std::string(verdict) + " ";
+        for (size_t i = 0; i < bytes.size() && i < 192; ++i) {
+            char hex[3];
+            snprintf(hex, sizeof hex, "%02X", static_cast<unsigned char>(bytes[i]));
+            expected += hex;
+        }
+        if (bytes.size() > 192) expected += "...";
+        check(seen_topic_payload("battery0/analog_frame", expected.c_str()), verdict);
+        reset_capture();
+    };
+    auto wrong = response_frame(std::string(GOOD_ANALOG).replace(2,2,"04"));
+    run_analog_cycle(th,wrong,11000);
+    th.h.publish_data();
+    expect("envelope",wrong);
+    auto valid = std::string("\x00\xff",2) + response_frame(GOOD_ANALOG);
+    run_analog_cycle(th,valid,22000);
+    g_pub_accept = false;
+    th.h.publish_data();
+    g_pub_accept = true;
+    th.h.publish_data();
+    expect("ok",valid);
+    th.h.publish_data();
+    check(!seen_topic_payload_contains("battery0/analog_frame",""),"no duplicate analog send");
+    auto bad = response_frame(std::string(GOOD_ANALOG).replace(6,4,"0000"));
+    run_analog_cycle(th,bad,33000);
+    th.h.publish_data();
+    expect("layout",bad);
+    std::string partial(193,'A');
+    run_analog_cycle(th,partial,44000);
+    th.h.tick();
+    g_ms += 1600;
+    th.h.tick();
+    th.h.publish_data();
+    expect("timeout",partial);
+    std::string huge(1025,'X');
+    run_analog_cycle(th,huge,g_ms + 11000);
+    for (int i = 0; i < 14; ++i) th.h.tick();
+    th.h.publish_data();
+    expect("overflow",huge);
+}
+
 int main() {
+    test_analog_wire_diagnostics();
     test_five_pack_boot();
     test_pack_freshness();
     test_alarm_wire_diagnostics();

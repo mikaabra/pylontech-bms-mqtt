@@ -23,6 +23,7 @@ public:
         , batteries_(num_batteries)
         , analog_(num_batteries), alarms_(num_batteries)
         , pending_alarm_frames_(num_batteries)
+        , pending_analog_frames_(num_batteries)
         , hyst_cell_voltages_(16 * num_batteries)
         , hyst_batt_temps_(6 * num_batteries)
         , hyst_batt_cell_min_(num_batteries)
@@ -91,6 +92,7 @@ public:
             while (uart_->available() && bytes_read < MAX_BYTES_PER_TICK) {
                 if (response_buf_.length() >= MAX_BUFFER_SIZE) {
                     int batt = current_batt_;
+                    capture_frame_(pending_analog_frames_[batt], "overflow");
                     ESP_LOGW("rs485", "Batt %d buffer overflow, draining UART", batt);
                     handle_analog_failure(batt);
                     response_buf_.clear();
@@ -115,7 +117,9 @@ public:
                     ESP_LOGD("rs485", "RX analog len=%d", (int)response.length());
 
                     std::string error = rs485_validate_response(response, pylontech_addr_, batt);
+                    const char* verdict = "layout";
                     if (!error.empty()) {
+                        verdict = "envelope";
                         ESP_LOGW("rs485", "Batt %d analog poll failed: %s", batt, error.c_str());
                         handle_analog_failure(batt);
                     } else {
@@ -136,6 +140,7 @@ public:
                                     handle_analog_failure(batt);
                                     break;
                                 }
+                                verdict = "ok";
                                 expire_packs_(now);
                                 analog_[batt].sample(now);
                                 last_analog_rx_ = now;
@@ -206,6 +211,7 @@ public:
                             handle_analog_failure(batt);
                         }
                     }
+                    capture_frame_(pending_analog_frames_[batt], verdict);
                     current_batt_ = (batt + 1) % num_batteries_;
                     last_analog_poll_ = now;
                     state_ = 0;
@@ -215,6 +221,7 @@ public:
 
             if (now - tx_time_ > 1500) {
                 int batt = current_batt_;
+                capture_frame_(pending_analog_frames_[batt], "timeout");
                 ESP_LOGW("rs485", "Batt %d analog timeout (rx=%d bytes)", batt, (int)response_buf_.length());
                 handle_analog_failure(batt);
                 current_batt_ = (batt + 1) % num_batteries_;
@@ -248,7 +255,7 @@ public:
             while (uart_->available() && bytes_read < MAX_BYTES_PER_TICK) {
                 if (response_buf_.length() >= MAX_BUFFER_SIZE) {
                     int batt = alarm_batt_;
-                    capture_alarm_(batt, "overflow");
+                    capture_frame_(pending_alarm_frames_[batt], "overflow");
                     ESP_LOGW("rs485", "Batt %d alarm buffer overflow, draining UART", batt);
                     handle_alarm_failure(batt);
                     response_buf_.clear();
@@ -278,17 +285,17 @@ public:
 
                     std::string error = rs485_validate_response(response, pylontech_addr_, batt);
                     if (!error.empty()) {
-                        capture_alarm_(batt, "envelope");
+                        capture_frame_(pending_alarm_frames_[batt], "envelope");
                         ESP_LOGW("rs485", "Batt %d alarm poll failed: %s", batt, error.c_str());
                         handle_alarm_failure(batt);
                     } else {
                         std::string data = response.substr(13, response.length() - 13 - 5);
                         if (data.length() < 40) {
-                            capture_alarm_(batt, "layout");
+                            capture_frame_(pending_alarm_frames_[batt], "layout");
                             ESP_LOGW("rs485", "Batt %d alarm response too short: %d bytes data", batt, (int)data.length());
                             handle_alarm_failure(batt);
                         } else if (parse_alarm_data(batt, data)) {
-                            capture_alarm_(batt, "ok");
+                            capture_frame_(pending_alarm_frames_[batt], "ok");
                             // Isolated malformed replies preserve the previous sample until
                             // expiry. The ten-strike latch diagnoses persistent failures.
                             expire_packs_(now);
@@ -302,7 +309,7 @@ public:
                                 }
                             }
                         } else {
-                            capture_alarm_(batt, "layout");
+                            capture_frame_(pending_alarm_frames_[batt], "layout");
                             ESP_LOGW("rs485", "Batt %d alarm INFO layout or hex failure", batt);
                             handle_alarm_failure(batt);
                         }
@@ -321,7 +328,7 @@ public:
 
             if (now - tx_time_ > 1500) {
                 int batt = alarm_batt_;
-                capture_alarm_(batt, "timeout");
+                capture_frame_(pending_alarm_frames_[batt], "timeout");
                 ESP_LOGW("rs485", "Batt %d alarm timeout", batt);
                 handle_alarm_failure(batt);
                 alarm_batt_++;
@@ -600,14 +607,17 @@ public:
 
         if (!(rotate_ & 1)) stack_pass();
 
-        // Best-effort wire diagnostics go last, outside the has_alarm
-        // gate. A refused enqueue retries until the next sample replaces it.
+        // Send wire evidence last, even if a rejected reply left the group
+        // offline. A refused enqueue retries until superseded by a new poll.
         for (int bb = 0; bb < num_batteries_ && pass_open_; ++bb) {
             const int batt = (bb + b0) % num_batteries_;
-            auto& frame = pending_alarm_frames_[batt];
-            if (frame.empty()) continue;
-            snprintf(topic, sizeof(topic), "%s/battery%d/alarm_frame", mqtt_prefix_.c_str(), batt);
-            if (publish_raw(topic, frame.c_str())) frame.clear();
+            auto send_frame = [&](const char* name, std::string& frame) {
+                if (frame.empty() || !pass_open_) return;
+                snprintf(topic, sizeof(topic), "%s/battery%d/%s_frame", mqtt_prefix_.c_str(), batt, name);
+                if (publish_raw(topic, frame.c_str())) frame.clear();
+            };
+            send_frame("alarm", pending_alarm_frames_[batt]);
+            send_frame("analog", pending_analog_frames_[batt]);
         }
 
         last_pass_ms_ = millis() - pass_start_ms_;
@@ -950,14 +960,13 @@ private:
     GatewayFreshness stack_analog_, stack_alarm_;
     int last_analog_count_ = -1, last_alarm_count_ = -1;
     uint32_t last_count_ms_ = 0;
-    std::vector<std::string> pending_alarm_frames_;
+    std::vector<std::string> pending_alarm_frames_, pending_analog_frames_;
 
     // Preserve bytes as received (including leading noise, checksum and CR).
-    // No network I/O on the UART path. A normal 16S/6T reply is 100 bytes.
-    void capture_alarm_(int batt, const char* result) {
+    // No network I/O on the UART path. Both poll types share the same cap.
+    void capture_frame_(std::string& frame, const char* result) {
         constexpr size_t max_bytes = 192;
         constexpr char hex[] = "0123456789ABCDEF";
-        auto& frame = pending_alarm_frames_[batt];
         frame = result;
         frame += " ";
         const size_t n = response_buf_.size() < max_bytes ? response_buf_.size() : max_bytes;
