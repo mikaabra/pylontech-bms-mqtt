@@ -1,0 +1,18 @@
+[Unit]
+Description=Passive battery Link recorder
+StartLimitIntervalSec=0
+
+[Service]
+User=@USER@
+RuntimeDirectory=sniff-capture
+RuntimeDirectoryPreserve=restart
+ExecStart=/usr/bin/python3 -B /opt/bms-recorder/recorder.py capture @HOME@/sniff-capture.txt @DEVICE@
+Restart=always
+RestartSec=5
+WatchdogSec=20
+WatchdogSignal=SIGTERM
+NoNewPrivileges=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
