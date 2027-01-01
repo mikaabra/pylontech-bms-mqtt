@@ -196,7 +196,7 @@ Both Python and ESPHome implementations have been verified to include:
 | MOSFET status | ✓ | ✓ |
 | Battery state | ✓ | ✓ |
 | Warnings/alarms | ✓ | ✓ |
-| CW flag (status_pos+18) | ✓ | ✓ |
+| Legacy CW interpretation (superseded by the [v2 diagnostic mapping](PROTOCOL_REFERENCE.md#cid20x44-alarm-data-response)) | historical | historical |
 | Stack totals | ✓ | ✓ |
 | Overvolt tracking | ✓ | ✓ |
 | HA Discovery auto-publish | - | ✓ |

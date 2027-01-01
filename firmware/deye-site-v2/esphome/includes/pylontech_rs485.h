@@ -3,6 +3,7 @@
 #include "mqtt_helpers.h"
 #include "hysteresis.h"
 #include "availability.h"
+#include "gateway_freshness.h"
 #include "breadcrumbs.h"
 #include "pylontech_protocol.h"
 
@@ -20,6 +21,9 @@ public:
         , device_status_topic_(device_status_topic)
         , availability_((std::string(mqtt_prefix) + "/status").c_str())
         , batteries_(num_batteries)
+        , analog_(num_batteries), alarms_(num_batteries)
+        , pending_alarm_frames_(num_batteries)
+        , pending_analog_frames_(num_batteries)
         , hyst_cell_voltages_(16 * num_batteries)
         , hyst_batt_temps_(6 * num_batteries)
         , hyst_batt_cell_min_(num_batteries)
@@ -39,10 +43,12 @@ public:
         , hyst_batt_balancing_cells_(num_batteries)
         , hyst_batt_overvolt_cells_(num_batteries)
         , hyst_batt_cw_cells_(num_batteries)
+        , hyst_batt_alarm_info_(num_batteries)
         , hyst_batt_charge_mosfet_(num_batteries)
         , hyst_batt_discharge_mosfet_(num_batteries)
         , hyst_batt_lmcharge_mosfet_(num_batteries)
         , hyst_batt_cw_active_(num_batteries)
+        , hyst_batt_soc_alarm_(num_batteries)
     {
     }
 
@@ -86,6 +92,7 @@ public:
             while (uart_->available() && bytes_read < MAX_BYTES_PER_TICK) {
                 if (response_buf_.length() >= MAX_BUFFER_SIZE) {
                     int batt = current_batt_;
+                    capture_frame_(pending_analog_frames_[batt], "overflow");
                     ESP_LOGW("rs485", "Batt %d buffer overflow, draining UART", batt);
                     handle_analog_failure(batt);
                     response_buf_.clear();
@@ -109,8 +116,10 @@ public:
                     int batt = current_batt_;
                     ESP_LOGD("rs485", "RX analog len=%d", (int)response.length());
 
-                    std::string error = rs485_validate_response(response, pylontech_addr_);
+                    std::string error = rs485_validate_response(response, pylontech_addr_, batt);
+                    const char* verdict = "layout";
                     if (!error.empty()) {
+                        verdict = "envelope";
                         ESP_LOGW("rs485", "Batt %d analog poll failed: %s", batt, error.c_str());
                         handle_analog_failure(batt);
                     } else {
@@ -123,13 +132,20 @@ public:
                             std::string data = response.substr(13, response.length() - 13 - 5);
                             BatteryData scratch;
                             Rs485AnalogResult pr = rs485_parse_analog_info(data, scratch);
-                            if (pr.status == Rs485AnalogStatus::Ok) {
+                            switch (pr.status) {
+                            case Rs485AnalogStatus::Ok: {
+                                if (!gateway_analog_valid(pr, scratch)) {
+                                    ESP_LOGW("rs485", "Batt %d unusable 16S/6T analog snapshot", batt);
+                                    invalidate_analog_(batt);
+                                    handle_analog_failure(batt);
+                                    break;
+                                }
+                                verdict = "ok";
+                                expire_packs_(now);
+                                analog_[batt].sample(now);
                                 last_analog_rx_ = now;
                                 has_analog_rx_ = true;
                                 availability_.mark_online(esphome::mqtt::global_mqtt_client);
-                            }
-                            switch (pr.status) {
-                            case Rs485AnalogStatus::Ok: {
                                 memcpy(batteries_[batt].cell_voltages, scratch.cell_voltages, sizeof(scratch.cell_voltages));
                                 for (int t = 0; t < 6; t++) batteries_[batt].cell_temps[t] = scratch.cell_temps[t];
                                 batteries_[batt].current = scratch.current;
@@ -175,6 +191,11 @@ public:
                                 ESP_LOGW("rs485", "Batt %d analog: bad hex in current/voltage/ah/cycles", batt);
                                 handle_analog_failure(batt);
                                 break;
+                            case Rs485AnalogStatus::NoVoltage:
+                                invalidate_analog_(batt);
+                                ESP_LOGW("rs485", "Batt %d analog: missing pack or cell voltages", batt);
+                                handle_analog_failure(batt);
+                                break;
                             case Rs485AnalogStatus::Truncated:
                                 ESP_LOGW("rs485", "Batt %d analog frame truncated: %d/%d cells, %d/%d temps, cur=%d v=%d rem=%d tot=%d cyc=%d",
                                          batt, pr.cells_read, pr.num_cells, pr.temps_read, pr.num_temps,
@@ -190,6 +211,7 @@ public:
                             handle_analog_failure(batt);
                         }
                     }
+                    capture_frame_(pending_analog_frames_[batt], verdict);
                     current_batt_ = (batt + 1) % num_batteries_;
                     last_analog_poll_ = now;
                     state_ = 0;
@@ -199,6 +221,7 @@ public:
 
             if (now - tx_time_ > 1500) {
                 int batt = current_batt_;
+                capture_frame_(pending_analog_frames_[batt], "timeout");
                 ESP_LOGW("rs485", "Batt %d analog timeout (rx=%d bytes)", batt, (int)response_buf_.length());
                 handle_analog_failure(batt);
                 current_batt_ = (batt + 1) % num_batteries_;
@@ -232,6 +255,7 @@ public:
             while (uart_->available() && bytes_read < MAX_BYTES_PER_TICK) {
                 if (response_buf_.length() >= MAX_BUFFER_SIZE) {
                     int batt = alarm_batt_;
+                    capture_frame_(pending_alarm_frames_[batt], "overflow");
                     ESP_LOGW("rs485", "Batt %d alarm buffer overflow, draining UART", batt);
                     handle_alarm_failure(batt);
                     response_buf_.clear();
@@ -240,7 +264,6 @@ public:
                     }
                     alarm_batt_++;
                     if (alarm_batt_ >= num_batteries_) {
-                        compute_stack_totals();
                         last_alarm_poll_ = now;
                         state_ = 0;
                     } else {
@@ -260,25 +283,24 @@ public:
                     int batt = alarm_batt_;
                     ESP_LOGD("rs485", "RX alarm len=%d", (int)response.length());
 
-                    std::string error = rs485_validate_response(response, pylontech_addr_);
+                    std::string error = rs485_validate_response(response, pylontech_addr_, batt);
                     if (!error.empty()) {
+                        capture_frame_(pending_alarm_frames_[batt], "envelope");
                         ESP_LOGW("rs485", "Batt %d alarm poll failed: %s", batt, error.c_str());
                         handle_alarm_failure(batt);
                     } else {
                         std::string data = response.substr(13, response.length() - 13 - 5);
                         if (data.length() < 40) {
+                            capture_frame_(pending_alarm_frames_[batt], "layout");
                             ESP_LOGW("rs485", "Batt %d alarm response too short: %d bytes data", batt, (int)data.length());
                             handle_alarm_failure(batt);
                         } else if (parse_alarm_data(batt, data)) {
-                            // has_alarm marks VALID data present: set only on
-                            // a fully parsed response. A parse failure below
-                            // (gateway feedback P2) preserves the previous
-                            // valid alarm set - ONE bad response must not
-                            // drop the battery from stack totals; the explicit
-                            // stale transition is handle_alarm_failure's
-                            // 10-strike poll alarm, same rule as analog.
+                            capture_frame_(pending_alarm_frames_[batt], "ok");
+                            // Isolated malformed replies preserve the previous sample until
+                            // expiry. The ten-strike latch diagnoses persistent failures.
+                            expire_packs_(now);
                             batteries_[batt].has_alarm = true;
-                            has_any_alarm_ = true;
+                            alarms_[batt].sample(now);
                             if (batteries_[batt].alarm_poll_failures > 0 || batteries_[batt].alarm_poll_alarm) {
                                 batteries_[batt].alarm_poll_failures = 0;
                                 if (batteries_[batt].alarm_poll_alarm) {
@@ -287,14 +309,14 @@ public:
                                 }
                             }
                         } else {
-                            ESP_LOGW("rs485", "Batt %d alarm hex parse failure", batt);
+                            capture_frame_(pending_alarm_frames_[batt], "layout");
+                            ESP_LOGW("rs485", "Batt %d alarm INFO layout or hex failure", batt);
                             handle_alarm_failure(batt);
                         }
                     }
 
                     alarm_batt_++;
                     if (alarm_batt_ >= num_batteries_) {
-                        compute_stack_totals();
                         last_alarm_poll_ = now;
                         state_ = 0;
                     } else {
@@ -306,11 +328,11 @@ public:
 
             if (now - tx_time_ > 1500) {
                 int batt = alarm_batt_;
+                capture_frame_(pending_alarm_frames_[batt], "timeout");
                 ESP_LOGW("rs485", "Batt %d alarm timeout", batt);
                 handle_alarm_failure(batt);
                 alarm_batt_++;
                 if (alarm_batt_ >= num_batteries_) {
-                    compute_stack_totals();
                     last_alarm_poll_ = now;
                     state_ = 0;
                 } else {
@@ -339,6 +361,11 @@ public:
 
         assign_slots_(now);   // idempotent: already-slotted instances are skipped
 
+        expire_packs_(now);
+        int alarm_count = 0;
+        for (const auto& pack : batteries_) if (pack.has_alarm) ++alarm_count;
+        compute_stack_totals();
+
         // 30s repair pass, gated internally (the yaml interval calls this
         // every 10s for the value pass): retained idempotent stamps — the
         // channel availability plus both alarm latches for every pack.
@@ -363,7 +390,7 @@ public:
         }
 
         float stack_cell_min = 99.0f, stack_cell_max = 0.0f;
-        float stack_temp_min = 99.0f, stack_temp_max = -99.0f;
+        float stack_temp_min = 100.0f, stack_temp_max = -100.0f;
         float stack_voltage = 0.0f;
         float stack_current = 0.0f;
         int valid_batts = 0;
@@ -393,15 +420,28 @@ public:
             }
         }
         if (valid_batts > 0) stack_voltage /= valid_batts;
+        const bool full_analog = valid_batts == num_batteries_;
+        const bool full_alarm = alarm_count == num_batteries_;
+        if (full_analog) stack_analog_.sample(now);
+        if (full_alarm) stack_alarm_.sample(now);
+        auto stack_pass = [&]() {
+            bc_mark(BC_PUB_STACK);
+            if (full_analog) {
+                publish_stack_values_(stack_cell_min, stack_cell_max, stack_voltage, stack_current,
+                                      stack_temp_min, stack_temp_max);
+                if (pass_open_) stack_analog_.ready = true;
+            }
+            if (full_alarm) {
+                publish_stack_alarms_();
+                if (pass_open_) stack_alarm_.ready = true;
+            }
+        };
+        publish_coverage_(valid_batts, alarm_count, now);
 
         // Stack position alternates (#53): FRONT on odd passes so a full
         // storm (every class crossing every pass) cannot starve the 9
         // stack instances into deferral; tail on even passes.
-        if (stack_cell_min < 99.0f && valid_batts > 0 && (rotate_ & 1)) {
-            bc_mark(BC_PUB_STACK);
-            publish_stack_values_(stack_cell_min, stack_cell_max, stack_voltage, stack_current,
-                                 stack_temp_min, stack_temp_max);
-        }
+        if (rotate_ & 1) stack_pass();
 
         // rotation: pack order advances by one per pass so chronic pool
         // pressure (issue #53) can't starve the same tail packs every time
@@ -420,48 +460,48 @@ public:
             if (batteries_[batt].has_analog && batt_min < 99.0f) {
                 int idx = batt;
 
-                if (hyst_batt_cell_min_[idx].decide(batt_min, 0.005f, 0.0f, 5.0f, 60000)) {
+                if (snapshot_due_(hyst_batt_cell_min_[idx], batt_min, 0.005f, 0.0f, 5.0f, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/cell_min", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%.3f", batt_min);
                     if (publish_raw(topic, payload)) hyst_batt_cell_min_[idx].commit();
                 }
-                if (hyst_batt_cell_max_[idx].decide(batt_max, 0.005f, 0.0f, 5.0f, 60000)) {
+                if (snapshot_due_(hyst_batt_cell_max_[idx], batt_max, 0.005f, 0.0f, 5.0f, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/cell_max", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%.3f", batt_max);
                     if (publish_raw(topic, payload)) hyst_batt_cell_max_[idx].commit();
                 }
                 float cell_delta = (batt_max - batt_min) * 1000.0f;
-                if (hyst_batt_cell_delta_[idx].decide(cell_delta, 5.0f, 0.0f, 5000.0f, 60000)) {
+                if (snapshot_due_(hyst_batt_cell_delta_[idx], cell_delta, 5.0f, 0.0f, 5000.0f, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/cell_delta_mv", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%.1f", cell_delta);
                     if (publish_raw(topic, payload)) hyst_batt_cell_delta_[idx].commit();
                 }
-                if (hyst_batt_voltage_[idx].decide(batteries_[batt].voltage, 0.1f, 0.0f, 100.0f, 60000)) {
+                if (snapshot_due_(hyst_batt_voltage_[idx], batteries_[batt].voltage, 0.1f, 0.0f, 100.0f, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/voltage", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%.2f", batteries_[batt].voltage);
                     if (publish_raw(topic, payload)) hyst_batt_voltage_[idx].commit();
                 }
-                if (hyst_batt_current_[idx].decide(batteries_[batt].current, 0.05f, -500.0f, 500.0f, 60000)) {
+                if (snapshot_due_(hyst_batt_current_[idx], batteries_[batt].current, 0.05f, -500.0f, 500.0f, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/current", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%.2f", batteries_[batt].current);
                     if (publish_raw(topic, payload)) hyst_batt_current_[idx].commit();
                 }
-                if (hyst_batt_soc_[idx].decide(batteries_[batt].soc, 1.0f, 0.0f, 100.0f, 60000)) {
+                if (snapshot_due_(hyst_batt_soc_[idx], batteries_[batt].soc, 1.0f, 0.0f, 100.0f, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/soc", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%.0f", batteries_[batt].soc);
                     if (publish_raw(topic, payload)) hyst_batt_soc_[idx].commit();
                 }
-                if (hyst_batt_remain_ah_[idx].decide(batteries_[batt].remain_ah, 0.5f, 0.0f, 1000.0f, 60000)) {
+                if (snapshot_due_(hyst_batt_remain_ah_[idx], batteries_[batt].remain_ah, 0.5f, 0.0f, 1000.0f, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/remain_ah", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%.1f", batteries_[batt].remain_ah);
                     if (publish_raw(topic, payload)) hyst_batt_remain_ah_[idx].commit();
                 }
-                if (hyst_batt_total_ah_[idx].decide(batteries_[batt].total_ah, 0.5f, 0.0f, 1000.0f, 60000)) {
+                if (snapshot_due_(hyst_batt_total_ah_[idx], batteries_[batt].total_ah, 0.5f, 0.0f, 1000.0f, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/total_ah", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%.1f", batteries_[batt].total_ah);
                     if (publish_raw(topic, payload)) hyst_batt_total_ah_[idx].commit();
                 }
-                if (hyst_batt_cycles_[idx].decide(batteries_[batt].cycles, 1, 0, 100000, 60000)) {
+                if (snapshot_due_(hyst_batt_cycles_[idx], batteries_[batt].cycles, 1, 0, 100000, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/cycles", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%d", batteries_[batt].cycles);
                     if (publish_raw(topic, payload)) hyst_batt_cycles_[idx].commit();
@@ -471,7 +511,7 @@ public:
             if (batteries_[batt].has_alarm) {
                 int idx = batt;
 
-                if (hyst_batt_balancing_count_[idx].decide(batteries_[batt].balancing_count, 1, 0, 100, 60000)) {
+                if (snapshot_due_(hyst_batt_balancing_count_[idx], batteries_[batt].balancing_count, 1, 0, 100, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/balancing_count", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%d", batteries_[batt].balancing_count);
                     bool ok = publish_raw(topic, payload);
@@ -483,7 +523,7 @@ public:
                     snprintf(topic, sizeof(topic), "%s/battery%d/balancing_cells", mqtt_prefix_.c_str(), batt);
                     if (publish_raw(topic, batteries_[batt].balancing_cells.c_str())) hyst_batt_balancing_cells_[idx].commit();
                 }
-                if (hyst_batt_overvolt_count_[idx].decide(batteries_[batt].overvolt_count, 1, 0, 100, 60000)) {
+                if (snapshot_due_(hyst_batt_overvolt_count_[idx], batteries_[batt].overvolt_count, 1, 0, 100, 60000)) {
                     snprintf(topic, sizeof(topic), "%s/battery%d/overvolt_count", mqtt_prefix_.c_str(), batt);
                     snprintf(payload, sizeof(payload), "%d", batteries_[batt].overvolt_count);
                     bool ok = publish_raw(topic, payload);
@@ -527,6 +567,15 @@ public:
                     snprintf(topic, sizeof(topic), "%s/battery%d/cw_cells", mqtt_prefix_.c_str(), batt);
                     if (publish_raw(topic, batteries_[batt].cw_cells.c_str())) hyst_batt_cw_cells_[idx].commit();
                 }
+                if (hyst_batt_soc_alarm_[idx].decide(batteries_[batt].soc_alarm)) {
+                    snprintf(topic, sizeof(topic), "%s/battery%d/soc_alarm", mqtt_prefix_.c_str(), batt);
+                    if (publish_raw(topic, batteries_[batt].soc_alarm ? "1" : "0")) hyst_batt_soc_alarm_[idx].commit();
+                }
+                if (hyst_batt_alarm_info_[idx].decide(batteries_[batt].alarm_info)) {
+                    snprintf(topic, sizeof(topic), "%s/battery%d/alarm_info", mqtt_prefix_.c_str(), batt);
+                    if (publish_raw(topic, batteries_[batt].alarm_info.c_str())) hyst_batt_alarm_info_[idx].commit();
+                }
+                if (pass_open_) alarms_[batt].ready = true;
             }
 
             if (batteries_[batt].has_analog && batt_min < 99.0f) {
@@ -534,7 +583,7 @@ public:
                     float v = batteries_[batt].cell_voltages[cell];
                     if (v > 0.1f) {
                         int cell_idx = batt * 16 + cell;
-                        if (hyst_cell_voltages_[cell_idx].decide(v, 0.010f, 0.0f, 5.0f, 300000)) {
+                        if (snapshot_due_(hyst_cell_voltages_[cell_idx], v, 0.010f, 0.0f, 5.0f, 300000)) {
                             snprintf(topic, sizeof(topic), "%s/battery%d/cell%02d", mqtt_prefix_.c_str(), batt, cell + 1);
                             snprintf(payload, sizeof(payload), "%.3f", v);
                             if (publish_raw(topic, payload)) hyst_cell_voltages_[cell_idx].commit();
@@ -545,20 +594,30 @@ public:
                     float temp = batteries_[batt].cell_temps[t];
                     if (temp > -40.0f && temp < 100.0f) {
                         int temp_idx = batt * 6 + t;
-                        if (hyst_batt_temps_[temp_idx].decide(temp, 0.2f, -40.0f, 100.0f, 300000)) {
+                        if (snapshot_due_(hyst_batt_temps_[temp_idx], temp, 0.2f, -40.0f, 100.0f, 300000)) {
                             snprintf(topic, sizeof(topic), "%s/battery%d/temp%d", mqtt_prefix_.c_str(), batt, t + 1);
                             snprintf(payload, sizeof(payload), "%.1f", temp);
                             if (publish_raw(topic, payload)) hyst_batt_temps_[temp_idx].commit();
                         }
                     }
                 }
+                if (pass_open_) analog_[batt].ready = true;
             }
         }
 
-        if (stack_cell_min < 99.0f && valid_batts > 0 && !(rotate_ & 1)) {
-            bc_mark(BC_PUB_STACK);
-            publish_stack_values_(stack_cell_min, stack_cell_max, stack_voltage, stack_current,
-                                 stack_temp_min, stack_temp_max);
+        if (!(rotate_ & 1)) stack_pass();
+
+        // Send wire evidence last, even if a rejected reply left the group
+        // offline. A refused enqueue retries until superseded by a new poll.
+        for (int bb = 0; bb < num_batteries_ && pass_open_; ++bb) {
+            const int batt = (bb + b0) % num_batteries_;
+            auto send_frame = [&](const char* name, std::string& frame) {
+                if (frame.empty() || !pass_open_) return;
+                snprintf(topic, sizeof(topic), "%s/battery%d/%s_frame", mqtt_prefix_.c_str(), batt, name);
+                if (publish_raw(topic, frame.c_str())) frame.clear();
+            };
+            send_frame("alarm", pending_alarm_frames_[batt]);
+            send_frame("analog", pending_analog_frames_[batt]);
         }
 
         last_pass_ms_ = millis() - pass_start_ms_;
@@ -574,6 +633,8 @@ public:
         bc_mark(BC_CHECK_STALE);
         BcScopeGuard bc_stale_guard_;
         uint32_t now = millis();
+        expire_packs_(now);
+        service_stamps_(now);
         if (!has_analog_rx_) {
             if (!availability_.stale) availability_.mark_stale(esphome::mqtt::global_mqtt_client);
             return;
@@ -591,7 +652,7 @@ public:
     // feeding itself with yet another full pass.
     void on_mqtt_connect() {
         assign_slots_(millis());   // idempotent; slots never move after assignment
-        has_any_alarm_ = false;
+        refresh_stamps_();
         restart_discovery();
     }
 
@@ -602,6 +663,7 @@ public:
     void on_short_reconnect() {
         availability_.on_connect(esphome::mqtt::global_mqtt_client);
         assign_slots_(millis());   // idempotent; outage cannot move slots
+        refresh_stamps_();
         for (int batt = 0; batt < num_batteries_; batt++) {
             publish_poll_alarm(batt, batteries_[batt].analog_poll_alarm);
             publish_alarm_poll_alarm(batt, batteries_[batt].alarm_poll_alarm);
@@ -640,11 +702,9 @@ public:
         }
 
         std::string device_json = R"("device":{"identifiers":["pylontech_rs485"],"name":"Pylontech RS485","manufacturer":"Pylontech","model":"BMS RS485"})";
-        // both the client last-will topic (device death) and the channel
-        // availability topic (RS485 data gone stale) gate HA availability
-        std::string avail_str = std::string(R"("availability":[{"topic":")") + device_status_topic_ +
-            R"(","payload_available":"online","payload_not_available":"offline"},{"topic":")" +
-            mqtt_prefix_ + R"(/status","payload_available":"online","payload_not_available":"offline"}],"availability_mode":"all")";
+        const auto device_avail = gateway_availability(device_status_topic_);
+        const auto stack_analog_avail = gateway_availability(device_status_topic_, mqtt_prefix_ + "/stack/analog_status");
+        const auto stack_alarm_avail = gateway_availability(device_status_topic_, mqtt_prefix_ + "/stack/alarm_status");
 
         const char* stack_sensors[][5] = {
             {"stack_cell_min", "Stack Cell Min", "V", "voltage", "measurement"},
@@ -659,8 +719,11 @@ public:
             {"stack_overvolt_count", "Stack Overvolt Cells", "", "", "measurement"},
             {"stack_overvolt_cells", "Stack Overvolt Cells List", "", "", ""},
             {"stack_alarms", "Stack Alarms", "", "", ""},
+            {"stack_analog_packs", "Stack Analog Packs", "", "", "measurement"},
+            {"stack_alarm_packs", "Stack Alarm Packs", "", "", "measurement"},
         };
-        for (int i = 0; i < 12; i++) {
+        for (size_t i = 0; i < sizeof(stack_sensors) / sizeof(*stack_sensors); ++i) {
+            const auto& avail_str = i < 7 ? stack_analog_avail : i < 12 ? stack_alarm_avail : device_avail;
             bc_mark(BC_PUB_DISC, (uint8_t) i);
             char uid[64];
             snprintf(uid, sizeof(uid), "pylontech_rs485_%s", stack_sensors[i][0]);
@@ -692,7 +755,7 @@ public:
             snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/pylontech_rs485/%s/config", stack_bin_names[i][0]);
             ord++;
             if (ord > disc_pos_) {
-                if (build_ha_binary_sensor_payload(payload, sizeof(payload), stack_bin_names[i][1], st, uid, "", "mdi:scale-balance", "1", "0", avail_str.c_str(), device_json.c_str())) {
+                if (build_ha_binary_sensor_payload(payload, sizeof(payload), stack_bin_names[i][1], st, uid, "", "mdi:scale-balance", "1", "0", stack_alarm_avail.c_str(), device_json.c_str())) {
                     if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                 }
                 disc_pos_ = ord;
@@ -705,6 +768,8 @@ public:
             snprintf(prefix, sizeof(prefix), "batt%d", batt);
             snprintf(state_prefix, sizeof(state_prefix), "%s/battery%d", mqtt_prefix_.c_str(), batt);
 
+            const auto analog_avail = gateway_availability(device_status_topic_, std::string(state_prefix) + "/analog_status");
+            const auto alarm_avail = gateway_availability(device_status_topic_, std::string(state_prefix) + "/alarm_status");
             const char* batt_sensor_names[][5] = {
                 {"cell_min", "Cell Min", "V", "voltage", "measurement"},
                 {"cell_max", "Cell Max", "V", "voltage", "measurement"},
@@ -722,10 +787,11 @@ public:
                 {"state", "State", "", "", ""},
                 {"warnings", "Warnings", "", "", ""},
                 {"alarms", "Alarms", "", "", ""},
-                {"cw_cells", "CW Cells List", "", "", ""},
+                {"cw_cells", "Cell Status List", "", "", ""},
+                {"alarm_info", "Alarm INFO Raw", "", "", ""},
             };
 
-            for (int i = 0; i < 17; i++) {
+            for (size_t i = 0; i < sizeof(batt_sensor_names) / sizeof(*batt_sensor_names); i++) {
                 char obj_id[32], name[48], st[64], uid[64];
                 snprintf(obj_id, sizeof(obj_id), "%s_%s", prefix, batt_sensor_names[i][0]);
                 snprintf(name, sizeof(name), "Battery %d %s", batt, batt_sensor_names[i][1]);
@@ -738,7 +804,7 @@ public:
                     snprintf(uid, sizeof(uid), "pylontech_rs485_%s", obj_id);
 
                     snprintf(topic, sizeof(topic), "homeassistant/sensor/pylontech_rs485/%s/config", obj_id);
-                    if (build_ha_sensor_payload(payload, sizeof(payload), name, st, uid, batt_sensor_names[i][2], batt_sensor_names[i][3], batt_sensor_names[i][4], avail_str.c_str(), device_json.c_str())) {
+                    if (build_ha_sensor_payload(payload, sizeof(payload), name, st, uid, batt_sensor_names[i][2], batt_sensor_names[i][3], batt_sensor_names[i][4], (i < 9 ? analog_avail : alarm_avail).c_str(), device_json.c_str())) {
                         if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                     }
                     disc_pos_ = ord;
@@ -751,9 +817,10 @@ public:
                 {"charge_mosfet", "Charge MOSFET"},
                 {"discharge_mosfet", "Discharge MOSFET"},
                 {"lmcharge_mosfet", "LM Charge MOSFET"},
-                {"cw_active", "Cell Warning"},
+                {"cw_active", "Cell Status Active"},
+                {"soc_alarm", "SOC Alarm"},
             };
-            for (int i = 0; i < 6; i++) {
+            for (size_t i = 0; i < sizeof(batt_binary_names) / sizeof(*batt_binary_names); i++) {
                 char obj_id[32], name[48], st[64], uid[64];
                 snprintf(obj_id, sizeof(obj_id), "%s_%s", prefix, batt_binary_names[i][0]);
                 snprintf(name, sizeof(name), "Battery %d %s", batt, batt_binary_names[i][1]);
@@ -763,7 +830,7 @@ public:
                 snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/pylontech_rs485/%s/config", obj_id);
                 ord++;
                 if (ord > disc_pos_) {
-                    if (build_ha_binary_sensor_payload(payload, sizeof(payload), name, st, uid, "", "", "1", "0", avail_str.c_str(), device_json.c_str())) {
+                    if (build_ha_binary_sensor_payload(payload, sizeof(payload), name, st, uid, "", "", "1", "0", alarm_avail.c_str(), device_json.c_str())) {
                         if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                     }
                     disc_pos_ = ord;
@@ -780,7 +847,7 @@ public:
                 snprintf(topic, sizeof(topic), "homeassistant/sensor/pylontech_rs485/%s/config", obj_id);
                 ord++;
                 if (ord > disc_pos_) {
-                    if (build_ha_sensor_payload(payload, sizeof(payload), name, st, uid, "V", "voltage", "measurement", avail_str.c_str(), device_json.c_str(), "", "", R"("suggested_display_precision":3)")) {
+                    if (build_ha_sensor_payload(payload, sizeof(payload), name, st, uid, "V", "voltage", "measurement", analog_avail.c_str(), device_json.c_str(), "", "", R"("suggested_display_precision":3)")) {
                         if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                     }
                     disc_pos_ = ord;
@@ -797,7 +864,7 @@ public:
                 snprintf(topic, sizeof(topic), "homeassistant/sensor/pylontech_rs485/%s/config", obj_id);
                 ord++;
                 if (ord > disc_pos_) {
-                    if (build_ha_sensor_payload(payload, sizeof(payload), name, st, uid, "°C", "temperature", "measurement", avail_str.c_str(), device_json.c_str())) {
+                    if (build_ha_sensor_payload(payload, sizeof(payload), name, st, uid, "°C", "temperature", "measurement", analog_avail.c_str(), device_json.c_str())) {
                         if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                     }
                     disc_pos_ = ord;
@@ -814,7 +881,7 @@ public:
                 snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/pylontech_rs485/%s/config", obj_id);
                 ord++;
                 if (ord > disc_pos_) {
-                    if (build_ha_binary_sensor_payload(payload, sizeof(payload), name, st, uid, "problem", "mdi:lan-disconnect", "ON", "OFF", avail_str.c_str(), device_json.c_str())) {
+                    if (build_ha_binary_sensor_payload(payload, sizeof(payload), name, st, uid, "problem", "mdi:lan-disconnect", "ON", "OFF", device_avail.c_str(), device_json.c_str())) {
                         if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                     }
                     disc_pos_ = ord;
@@ -822,7 +889,7 @@ public:
             }
 
             {
-                char obj_id[32], name[48], st[64], uid[64];
+                char obj_id[40], name[48], st[72], uid[64];
                 snprintf(obj_id, sizeof(obj_id), "%s_alarm_poll_alarm", prefix);
                 snprintf(name, sizeof(name), "Battery %d Alarm Poll Alarm", batt);
                 snprintf(st, sizeof(st), "%s/alarm_poll_alarm", state_prefix);
@@ -831,7 +898,7 @@ public:
                 snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/pylontech_rs485/%s/config", obj_id);
                 ord++;
                 if (ord > disc_pos_) {
-                    if (build_ha_binary_sensor_payload(payload, sizeof(payload), name, st, uid, "problem", "mdi:lan-disconnect", "ON", "OFF", avail_str.c_str(), device_json.c_str())) {
+                    if (build_ha_binary_sensor_payload(payload, sizeof(payload), name, st, uid, "problem", "mdi:lan-disconnect", "ON", "OFF", device_avail.c_str(), device_json.c_str())) {
                         if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                     }
                     disc_pos_ = ord;
@@ -887,9 +954,30 @@ private:
     uint32_t last_alarm_poll_ = 0;
     uint32_t last_analog_rx_ = 0;
     bool has_analog_rx_ = false;
-    bool has_any_alarm_ = false;
 
     std::vector<BatteryData> batteries_;
+    std::vector<GatewayFreshness> analog_, alarms_;
+    GatewayFreshness stack_analog_, stack_alarm_;
+    int last_analog_count_ = -1, last_alarm_count_ = -1;
+    uint32_t last_count_ms_ = 0;
+    std::vector<std::string> pending_alarm_frames_, pending_analog_frames_;
+
+    // Preserve bytes as received (including leading noise, checksum and CR).
+    // No network I/O on the UART path. Both poll types share the same cap.
+    void capture_frame_(std::string& frame, const char* result) {
+        constexpr size_t max_bytes = 192;
+        constexpr char hex[] = "0123456789ABCDEF";
+        frame = result;
+        frame += " ";
+        const size_t n = response_buf_.size() < max_bytes ? response_buf_.size() : max_bytes;
+        frame.reserve(frame.size() + n * 2 + 3);
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t c = static_cast<uint8_t>(response_buf_[i]);
+            frame += hex[c >> 4];
+            frame += hex[c & 15];
+        }
+        if (n < response_buf_.size()) frame += "...";
+    }
 
     int stack_balancing_count_ = 0;
     std::string stack_balancing_cells_;
@@ -909,9 +997,9 @@ private:
     std::vector<HysteresisFloat> hyst_batt_remain_ah_, hyst_batt_total_ah_;
     std::vector<HysteresisInt> hyst_batt_cycles_, hyst_batt_balancing_count_, hyst_batt_overvolt_count_;
     std::vector<HysteresisString> hyst_batt_states_, hyst_batt_warnings_, hyst_batt_alarms_;
-    std::vector<HysteresisString> hyst_batt_balancing_cells_, hyst_batt_overvolt_cells_, hyst_batt_cw_cells_;
+    std::vector<HysteresisString> hyst_batt_balancing_cells_, hyst_batt_overvolt_cells_, hyst_batt_cw_cells_, hyst_batt_alarm_info_;
     std::vector<HysteresisBool> hyst_batt_charge_mosfet_, hyst_batt_discharge_mosfet_, hyst_batt_lmcharge_mosfet_;
-    std::vector<HysteresisBool> hyst_batt_cw_active_;
+    std::vector<HysteresisBool> hyst_batt_cw_active_, hyst_batt_soc_alarm_;
 
     // PublishPacer: 1 ms producer pacing between publishes, feeding the
     // task watchdog between them; the async backend (#42/#44) moved all
@@ -989,12 +1077,103 @@ private:
         return sent;
     }
 
+    // Send a new snapshot before exposing recovered entities. Once each
+    // value lands, its original heartbeat slot and thresholds apply again.
+    template<class H, class V, class T>
+    bool snapshot_due_(H& h, V value, T delta, T low, T high, uint32_t heartbeat) {
+        if (!std::isfinite(value) || value < low || value > high) return false;
+        if (!h.first) return h.decide(value, delta, low, high, heartbeat);
+        h.pending_val_ = value;
+        return true;
+    }
+
+    void invalidate_analog_(int b) {
+        analog_[b].invalidate();
+        stack_analog_.invalidate();
+        batteries_[b].has_analog = false;
+        for (auto* h : {&hyst_batt_cell_min_[b], &hyst_batt_cell_max_[b], &hyst_batt_cell_delta_[b],
+                        &hyst_batt_voltage_[b], &hyst_batt_current_[b], &hyst_batt_soc_[b],
+                        &hyst_batt_remain_ah_[b], &hyst_batt_total_ah_[b],
+                        &hyst_stack_voltage_, &hyst_stack_current_, &hyst_stack_cell_min_,
+                        &hyst_stack_cell_max_, &hyst_stack_cell_delta_, &hyst_stack_temp_min_,
+                        &hyst_stack_temp_max_}) h->reset();
+        hyst_batt_cycles_[b].reset();
+        for (int i = 0; i < 16; ++i) hyst_cell_voltages_[16*b+i].reset();
+        for (int i = 0; i < 6; ++i) hyst_batt_temps_[6*b+i].reset();
+    }
+
+    void invalidate_alarm_(int b) {
+        alarms_[b].invalidate();
+        stack_alarm_.invalidate();
+        batteries_[b].has_alarm = false;
+        for (auto* h : {&hyst_batt_states_[b], &hyst_batt_warnings_[b], &hyst_batt_alarms_[b],
+                        &hyst_batt_balancing_cells_[b], &hyst_batt_overvolt_cells_[b],
+                        &hyst_batt_cw_cells_[b], &hyst_batt_alarm_info_[b],
+                        &hyst_stack_balancing_cells_, &hyst_stack_overvolt_cells_, &hyst_stack_alarms_})
+            h->reset();
+        for (auto* h : {&hyst_batt_charge_mosfet_[b], &hyst_batt_discharge_mosfet_[b],
+                        &hyst_batt_lmcharge_mosfet_[b], &hyst_batt_cw_active_[b],
+                        &hyst_batt_soc_alarm_[b]}) h->reset();
+        hyst_batt_balancing_count_[b].reset();
+        hyst_batt_overvolt_count_[b].reset();
+        hyst_stack_balancing_count_.reset();
+        hyst_stack_overvolt_count_.reset();
+    }
+
+    void expire_packs_(uint32_t now) {
+        // Analog rotates through five packs (~52s), alarm sweeps take ~32s.
+        // Retain the ten-strike poll alarms separately from data freshness.
+        for (int b = 0; b < num_batteries_; ++b) {
+            if (analog_[b].expire(now, 90000)) invalidate_analog_(b);
+            if (alarms_[b].expire(now, 75000)) invalidate_alarm_(b);
+        }
+    }
+
+    void refresh_stamps_() {
+        for (auto& f : analog_) f.announced = false;
+        for (auto& f : alarms_) f.announced = false;
+        stack_analog_.announced = stack_alarm_.announced = false;
+        last_analog_count_ = last_alarm_count_ = -1;
+    }
+
+    void service_stamps_(uint32_t now) {
+        auto send = [&](GatewayFreshness& f, const std::string& suffix) {
+            f.service(now, [&](const char* value) {
+                return publish_retained_(suffix, value);
+            });
+        };
+        for (int b = 0; b < num_batteries_; ++b) {
+            const std::string pack = "/battery" + std::to_string(b);
+            send(analog_[b], pack + "/analog_status");
+            send(alarms_[b], pack + "/alarm_status");
+        }
+        send(stack_analog_, "/stack/analog_status");
+        send(stack_alarm_, "/stack/alarm_status");
+    }
+
+    bool publish_retained_(const std::string& suffix, const std::string& payload) {
+        bool ok = esphome::mqtt::global_mqtt_client->publish(mqtt_prefix_ + suffix, payload, 0, true);
+        raw_pacer_.pace();
+        return ok;
+    }
+
+    void publish_coverage_(int analog, int alarms, uint32_t now) {
+        bool due = now - last_count_ms_ >= 30000;
+        if (due) last_count_ms_ = now;
+        auto count = [&](int value, int& previous, const char* suffix) {
+            if (due || value != previous)
+                previous = publish_retained_(suffix, std::to_string(value)) ? value : -1;
+        };
+        count(analog, last_analog_count_, "/stack/analog_packs");
+        count(alarms, last_alarm_count_, "/stack/alarm_packs");
+    }
+
     void handle_analog_failure(int batt) {
         batteries_[batt].analog_poll_failures++;
         if (batteries_[batt].analog_poll_failures >= 10 && !batteries_[batt].analog_poll_alarm) {
             batteries_[batt].analog_poll_alarm = true;
-            batteries_[batt].has_analog = false;
-            // clear frozen values so the dead battery stops feeding
+            invalidate_analog_(batt);
+            // Clear frozen values so the dead battery stops feeding
             // stack cell/temp/voltage/current totals
             memset(batteries_[batt].cell_voltages, 0, sizeof(batteries_[batt].cell_voltages));
             for (int t = 0; t < 6; t++) batteries_[batt].cell_temps[t] = -999.0f;
@@ -1011,7 +1190,7 @@ private:
         batteries_[batt].alarm_poll_failures++;
         if (batteries_[batt].alarm_poll_failures >= 10 && !batteries_[batt].alarm_poll_alarm) {
             batteries_[batt].alarm_poll_alarm = true;
-            batteries_[batt].has_alarm = false;
+            invalidate_alarm_(batt);
             publish_alarm_poll_alarm(batt, true);
         }
     }
@@ -1026,7 +1205,7 @@ private:
     // immediately.
     void assign_slots_(uint32_t now) {
         const uint16_t n60 = (uint16_t) (9 + 11 * num_batteries_);
-        const uint16_t n300 = (uint16_t) (22 * num_batteries_ + 53);   // cells/temps + change types
+        const uint16_t n300 = (uint16_t) ((22 + 12) * num_batteries_ + 3);   // cells/temps + change types
         uint16_t k60 = 0, k300 = 0;
         auto slot_f60 = [&](HysteresisFloat& h) {
             if (h.slot_assigned()) return;
@@ -1087,10 +1266,12 @@ private:
             slot_s300(hyst_batt_balancing_cells_[b]);
             slot_s300(hyst_batt_overvolt_cells_[b]);
             slot_s300(hyst_batt_cw_cells_[b]);
+            slot_s300(hyst_batt_alarm_info_[b]);
             slot_b300(hyst_batt_charge_mosfet_[b]);
             slot_b300(hyst_batt_discharge_mosfet_[b]);
             slot_b300(hyst_batt_lmcharge_mosfet_[b]);
             slot_b300(hyst_batt_cw_active_[b]);
+            slot_b300(hyst_batt_soc_alarm_[b]);
         }
     }
 
@@ -1102,72 +1283,74 @@ private:
                                float stack_current, float stack_temp_min, float stack_temp_max) {
         char payload[32];
 
-        if (hyst_stack_cell_min_.decide(stack_cell_min, 0.005f, 0.0f, 5.0f, 60000)) {
+        if (snapshot_due_(hyst_stack_cell_min_, stack_cell_min, 0.005f, 0.0f, 5.0f, 60000)) {
             snprintf(payload, sizeof(payload), "%.3f", stack_cell_min);
             if (publish_raw((mqtt_prefix_ + "/stack/cell_min").c_str(), payload))
                 hyst_stack_cell_min_.commit();
         }
-        if (hyst_stack_cell_max_.decide(stack_cell_max, 0.005f, 0.0f, 5.0f, 60000)) {
+        if (snapshot_due_(hyst_stack_cell_max_, stack_cell_max, 0.005f, 0.0f, 5.0f, 60000)) {
             snprintf(payload, sizeof(payload), "%.3f", stack_cell_max);
             if (publish_raw((mqtt_prefix_ + "/stack/cell_max").c_str(), payload))
                 hyst_stack_cell_max_.commit();
         }
         float stack_cell_delta = (stack_cell_max - stack_cell_min) * 1000.0f;
-        if (hyst_stack_cell_delta_.decide(stack_cell_delta, 5.0f, 0.0f, 5000.0f, 60000)) {
+        if (snapshot_due_(hyst_stack_cell_delta_, stack_cell_delta, 5.0f, 0.0f, 5000.0f, 60000)) {
             snprintf(payload, sizeof(payload), "%.1f", stack_cell_delta);
             if (publish_raw((mqtt_prefix_ + "/stack/cell_delta_mv").c_str(), payload))
                 hyst_stack_cell_delta_.commit();
         }
-        if (hyst_stack_voltage_.decide(stack_voltage, 0.1f, 0.0f, 100.0f, 60000)) {
+        if (snapshot_due_(hyst_stack_voltage_, stack_voltage, 0.1f, 0.0f, 100.0f, 60000)) {
             snprintf(payload, sizeof(payload), "%.2f", stack_voltage);
             if (publish_raw((mqtt_prefix_ + "/stack/voltage").c_str(), payload))
                 hyst_stack_voltage_.commit();
         }
-        if (hyst_stack_current_.decide(stack_current, 0.05f, -500.0f, 500.0f, 60000)) {
+        if (snapshot_due_(hyst_stack_current_, stack_current, 0.05f, -500.0f * num_batteries_, 500.0f * num_batteries_, 60000)) {
             snprintf(payload, sizeof(payload), "%.2f", stack_current);
             if (publish_raw((mqtt_prefix_ + "/stack/current").c_str(), payload))
                 hyst_stack_current_.commit();
         }
-        if (stack_temp_min < 99.0f) {
-            if (hyst_stack_temp_min_.decide(stack_temp_min, 0.2f, -40.0f, 100.0f, 60000)) {
+        if (stack_temp_min < 100.0f) {
+            if (snapshot_due_(hyst_stack_temp_min_, stack_temp_min, 0.2f, -40.0f, 100.0f, 60000)) {
                 snprintf(payload, sizeof(payload), "%.1f", stack_temp_min);
                 if (publish_raw((mqtt_prefix_ + "/stack/temp_min").c_str(), payload))
                     hyst_stack_temp_min_.commit();
             }
-            if (hyst_stack_temp_max_.decide(stack_temp_max, 0.2f, -40.0f, 100.0f, 60000)) {
+            if (snapshot_due_(hyst_stack_temp_max_, stack_temp_max, 0.2f, -40.0f, 100.0f, 60000)) {
                 snprintf(payload, sizeof(payload), "%.1f", stack_temp_max);
                 if (publish_raw((mqtt_prefix_ + "/stack/temp_max").c_str(), payload))
                     hyst_stack_temp_max_.commit();
             }
         }
-        if (has_any_alarm_) {
-            if (hyst_stack_balancing_count_.decide(stack_balancing_count_, 1, 0, 100, 60000)) {
-                snprintf(payload, sizeof(payload), "%d", stack_balancing_count_);
-                bool ok = publish_raw((mqtt_prefix_ + "/stack/balancing_count").c_str(), payload);
-                ok = publish_raw((mqtt_prefix_ + "/stack/balancing_active").c_str(),
-                                 stack_balancing_count_ > 0 ? "1" : "0") && ok;
-                if (ok) hyst_stack_balancing_count_.commit();
-            }
-            if (hyst_stack_balancing_cells_.decide(stack_balancing_cells_)) {
-                if (publish_raw((mqtt_prefix_ + "/stack/balancing_cells").c_str(), stack_balancing_cells_.c_str()))
-                    hyst_stack_balancing_cells_.commit();
-            }
-            if (hyst_stack_overvolt_count_.decide(stack_overvolt_count_, 1, 0, 100, 60000)) {
-                snprintf(payload, sizeof(payload), "%d", stack_overvolt_count_);
-                bool ok = publish_raw((mqtt_prefix_ + "/stack/overvolt_count").c_str(), payload);
-                ok = publish_raw((mqtt_prefix_ + "/stack/overvolt_active").c_str(),
-                                 stack_overvolt_count_ > 0 ? "1" : "0") && ok;
-                if (ok) hyst_stack_overvolt_count_.commit();
-            }
-            if (hyst_stack_overvolt_cells_.decide(stack_overvolt_cells_)) {
-                if (publish_raw((mqtt_prefix_ + "/stack/overvolt_cells").c_str(), stack_overvolt_cells_.c_str()))
-                    hyst_stack_overvolt_cells_.commit();
-            }
-            if (hyst_stack_alarms_.decide(stack_alarms_)) {
-                if (publish_raw((mqtt_prefix_ + "/stack/alarms").c_str(),
-                                stack_alarms_.empty() ? "" : stack_alarms_.c_str()))
-                    hyst_stack_alarms_.commit();
-            }
+    }
+
+    void publish_stack_alarms_() {
+        char payload[32];
+        if (snapshot_due_(hyst_stack_balancing_count_, stack_balancing_count_, 1, 0, 100, 60000)) {
+            snprintf(payload, sizeof(payload), "%d", stack_balancing_count_);
+            bool ok = publish_raw((mqtt_prefix_ + "/stack/balancing_count").c_str(), payload);
+            ok = publish_raw((mqtt_prefix_ + "/stack/balancing_active").c_str(),
+                             stack_balancing_count_ > 0 ? "1" : "0") && ok;
+            if (ok) hyst_stack_balancing_count_.commit();
+        }
+        if (hyst_stack_balancing_cells_.decide(stack_balancing_cells_)) {
+            if (publish_raw((mqtt_prefix_ + "/stack/balancing_cells").c_str(), stack_balancing_cells_.c_str()))
+                hyst_stack_balancing_cells_.commit();
+        }
+        if (snapshot_due_(hyst_stack_overvolt_count_, stack_overvolt_count_, 1, 0, 100, 60000)) {
+            snprintf(payload, sizeof(payload), "%d", stack_overvolt_count_);
+            bool ok = publish_raw((mqtt_prefix_ + "/stack/overvolt_count").c_str(), payload);
+            ok = publish_raw((mqtt_prefix_ + "/stack/overvolt_active").c_str(),
+                             stack_overvolt_count_ > 0 ? "1" : "0") && ok;
+            if (ok) hyst_stack_overvolt_count_.commit();
+        }
+        if (hyst_stack_overvolt_cells_.decide(stack_overvolt_cells_)) {
+            if (publish_raw((mqtt_prefix_ + "/stack/overvolt_cells").c_str(), stack_overvolt_cells_.c_str()))
+                hyst_stack_overvolt_cells_.commit();
+        }
+        if (hyst_stack_alarms_.decide(stack_alarms_)) {
+            if (publish_raw((mqtt_prefix_ + "/stack/alarms").c_str(),
+                            stack_alarms_.empty() ? "" : stack_alarms_.c_str()))
+                hyst_stack_alarms_.commit();
         }
     }
 
@@ -1197,8 +1380,7 @@ private:
         for (int b = 0; b < num_batteries_; b++) {
             if (!batteries_[b].has_alarm) continue;
             if (!batteries_[b].alarms.empty()) {
-                if (!stack_alarms_str.empty()) stack_alarms_str += ",";
-                stack_alarms_str += batteries_[b].alarms;
+                append_alarm_label(stack_alarms_str, batteries_[b].alarms);
             }
         }
         stack_alarms_ = stack_alarms_str;
@@ -1210,7 +1392,7 @@ private:
 
     bool parse_alarm_data(int batt, const std::string& data) {
         BatteryData scratch;
-        if (!rs485_parse_alarm_info(data, scratch)) return false;
+        if (data.size() != 82 || !rs485_parse_alarm_info(data, scratch)) return false;
         batteries_[batt].overvolt_count = scratch.overvolt_count;
         batteries_[batt].overvolt_cells = scratch.overvolt_cells;
         batteries_[batt].balancing_count = scratch.balancing_count;
@@ -1221,7 +1403,9 @@ private:
         batteries_[batt].warnings = scratch.warnings;
         batteries_[batt].alarms = scratch.alarms;
         batteries_[batt].cw_active = scratch.cw_active;
+        batteries_[batt].soc_alarm = scratch.soc_alarm;
         batteries_[batt].cw_cells = scratch.cw_cells;
+        batteries_[batt].alarm_info = scratch.alarm_info;
         batteries_[batt].state = scratch.state;
         return true;
     }

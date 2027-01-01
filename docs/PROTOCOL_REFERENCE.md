@@ -2,7 +2,7 @@
 
 Comprehensive documentation of CAN and RS485 protocols for Pylontech-compatible BMS systems, plus EPever UPower-HI inverter protocols for the planned protocol translator project.
 
-**Note:** Protocol details in this document have been verified against working implementations in `pylon_can2mqtt.py` and `pylon_rs485_monitor.py`, tested with Shoto SDA10-48200 batteries.
+This reference covers the Shoto SDA10-48200 installation. The v2 gateway uses the Richpower profile for RS485 extension flags and the [Pylontech CAN V1.2 specification](https://www.smartphoton.ch/wp-content/uploads/2022/09/CAN-Bus-protocol-PYLON-low-voltage-V1.2-20180408.pdf) for standard CAN flags. Historical Python code shares some earlier decoding errors.
 
 ## Table of Contents
 
@@ -38,7 +38,9 @@ Comprehensive documentation of CAN and RS485 protocols for Pylontech-compatible 
 | 0-1 | Max Charge Voltage | V | ÷10 | Voltage to charge to |
 | 2-3 | Max Charge Current | A | ÷10 | Current limit for charging |
 | 4-5 | Max Discharge Current | A | ÷10 | Current limit for discharging |
-| 6-7 | Min Discharge Voltage | V | ÷10 | Low voltage cutoff |
+| 6-7 | Min Discharge Voltage | V | ÷10 | Shoto extension. V1.2 leaves bytes 6–7 unspecified. |
+
+The two current fields are signed 16-bit integers. The gateway accepts 0–500 A magnitudes on this installation. Invalid limits or invalid SOC/SOH increment the CAN error counter and do not refresh channel availability. Other valid messages can keep the channel online, so availability alone cannot prove that each field is fresh.
 
 **Example:** `14 02 74 0E 74 0E CC 01`
 - Max charge voltage: 0x0214 = 532 → 53.2V
@@ -102,15 +104,7 @@ Bitfield per the official Pylontech CAN V1.2 PDF (2018-04-08):
 #### 0x35C - Battery Charge Request Flags (V1.2)
 **Length:** 1-2 bytes (only byte 0 is used)
 
-> **Observed on the production stack (2026-10):** the Shoto SDA10-48200 packs
-> send 0x35C as **8-byte** frames, and deye-bms-can (which requires 8 bytes)
-> logged zero frame-size errors over 14 days / 6.1M frames while
-> `deye_bms/can/charge_enabled` & co updated live. A strict 1-2 byte
-> Pylontech V1.2 pack (per Setfire captures) would be silently rejected by
-> the 8-byte check — if the fleet ever mixes vendors, watch
-> `deye_bms/diag/error_count` rising.
-
-**Byte 0 bit mapping (verified against [Setfire Labs documentation](https://www.setfirelabs.com/energy-monitoring/pylontech-battery-can-comms-v1-2-vs-v1-3)):**
+The gateway accepts 1 or 2 bytes and the 8-byte padded variant observed on Shoto. Byte 0 follows Pylontech V1.2 table 5. MQTT keys under `can/` in descending bit order are `charge_enabled`, `discharge_enabled`, `force_charge`, `force_charge_ii` and `request_full_charge`. The original force-charge topic continues to mean level I alone. These topics report requests and send no commands.
 
 | Bit | Mask | Field Name | Meaning |
 |-----|------|------------|---------|
@@ -267,84 +261,79 @@ Response INFO field structure (all values ASCII hex, 2 chars per byte):
 
 **Temperature conversion:** `celsius = (raw - 2731) / 10.0`
 
+The v2 analog decoder rejects boot samples with zero pack voltage or no nonzero cell voltage. A checksum-valid Link reply with both conditions is in the host tests.
+
 ### CID2=0x44 Alarm Data Response
 
-Response structure (more complex, variable length):
+#### Layout and evidence
 
-| Section | Description |
-|---------|-------------|
-| Per-cell status | 0x00=normal, 0x01=undervolt, 0x02=overvolt |
-| Per-temp status | 0x00=normal, 0x01=undertemp, 0x02=overtemp |
-| GB_Byte section | Current status, Pack voltage status |
-| Ext_Bit section | Detailed flags (see below) |
+The [vendor XML](../BMS073-H17-BL08-16S-en-US.xml) defines three `GB_Byte` blocks, one `Ext_Bit` block and one `Mode_Byte`. Read the INFO bytes in this order.
 
-#### Ext_Bit Section Layout (Verified from BMS XML + Working Code)
+1. Flags, pack, cell count, one status per cell.
+2. Temperature count, one status per temperature, then current status and pack voltage status.
+3. Extension count `0C`. The XML specifies `ByteNumAdjust = -1`, leaving 11 extension bytes and a separate mode byte. A 16-cell, six-temperature reply contains 41 INFO bytes.
 
-**Critical:** The Ext_Bit section starts 3 bytes (6 hex chars) after the status section start:
-```
-status_pos = temp_start + num_temps * 2
-ext_bit_start = status_pos + 6  # Skip Current(1) + PackVolt(1) + Count(1)
-```
+Let `status_pos` be the ASCII hex position of the current status. Extension byte `i` begins at `status_pos + 6 + 2*i`. The v2 parser validates the whole INFO field before committing. It accepts 1–16 cells, up to six temperature statuses and the exact 12-byte tail. Short, malformed or unsupported layouts count as poll failures. The previous good result remains through isolated failures. The gateway requires 16 cells and six temperature statuses. Alarm availability expires independently of the ten-failure poll alarm.
 
-| ByteIndex | Hex Offset | Bit | Flag Name | Type |
-|-----------|------------|-----|-----------|------|
-| 0 | ext_bit_start+0 | 0 | Balance On | Normal |
-| 0 | ext_bit_start+0 | 1 | Static Balance | Normal |
-| 0 | ext_bit_start+0 | 2 | Static Balance Timeout | Protect |
-| 4 | ext_bit_start+8 | 0 | Cell Over Voltage Alarm | Warn |
-| 4 | ext_bit_start+8 | 1 | Cell Over Voltage Protect | Warn |
-| 4 | ext_bit_start+8 | 2 | Cell Under Voltage Alarm | Warn |
-| 4 | ext_bit_start+8 | 3 | Cell Under Voltage Protect | **Protect** |
-| 4 | ext_bit_start+8 | 4 | Pack Over Voltage Alarm | Warn |
-| 4 | ext_bit_start+8 | 5 | Pack Over Voltage Protect | Warn |
-| 4 | ext_bit_start+8 | 6 | Pack Under Voltage Alarm | Warn |
-| 4 | ext_bit_start+8 | 7 | Pack Under Voltage Protect | **Protect** |
-| 8 | ext_bit_start+16 | 0 | DISCHG_MOSFET On | Normal |
-| 8 | ext_bit_start+16 | 1 | CHG_MOSFET On | Normal |
-| 8 | ext_bit_start+16 | 2 | LMCHG_MOSFET On | Normal |
-| 8 | ext_bit_start+16 | 3 | Heat_MOSFET On | Normal |
-| 9 | ext_bit_start+18 | 0-7 | Balance1-8 (bit0=cell1) | Normal |
-| 10 | ext_bit_start+20 | 0-7 | Balance9-16 (bit0=cell9) | Normal |
+| Extension byte | Bits in ascending order | Interpretation |
+|---|---|---|
+| 0 | 0, 1, 2, 3, 6 | Balance on, static balance, static balance timeout (Protect), temperature inhibit, communications protection on |
+| 1 | 0–7 | Cell high, cell low, pack high, pack low. Each pair is Warn then Protect |
+| 2 | 0–7 | Charge hot, charge cold, discharge hot, discharge cold. Each pair is Warn then Protect |
+| 3 | 0–3, 4, 6, 7 | Ambient hot/cold pairs, MOSFET overtemperature protection, fire warning, MOSFET overtemperature warning |
+| 4 | 0–2, 3–5, 6, 7 | Charge and discharge current triples (warning, protection, secondary protection), short circuit and reverse connection protections |
+| 5 | 0–2 | Charge current, discharge current and short circuit protection locks |
+| 6 | 2, 3, 4, 5 | SOC alarm, zero calibration needed, gyro uncalibrated, gyro locked |
+| 7 | 0–7 | Voltage difference, NTC, AFE, charge MOSFET, discharge MOSFET, communication anti-theft, current acquisition and gyro faults |
+| 8 | 0–3 | Discharge, charge, current-limit charge and heat MOSFETs |
+| 9, 10 | 0–7 each | Balance cells 1–8 and 9–16. Only count when byte 0 bit 0 is set |
 
-**Verified behavior:**
-- Balancing cells only reported when ByteIndex 0 bit 0 (Balance On) is set
-- Cell overvolt at 100% SOC is warning only, not alarm
-- Only undervolt protections (bit 3, bit 7) are actual alarms
+The [firmware table](../firmware/deye-site-v2/esphome/includes/pylontech_protocol.h) covers all 47 vendor fault flags. It routes Warn entries to per-pack warnings and Protect entries to per-pack alarms. This preserves the vendor classification even for names such as Fire Alarm (Warn). These categories alone do not describe the risk of a fault. Only protections and the current/pack GB alarm policy feed `stack/alarms`. Check per-pack warnings too. Extra normal indications such as the heater and unassigned bits remain in `alarm_info`. The mode byte has documented values `01` discharge, `02` charge, `04` float, `08` full, `10` standby and `20` shutdown. Combining these as flags and treating zero as idle are gateway conventions.
 
-#### Operating State (Last Byte)
+#### Migration and field verification, 2027-01-01
 
-| Bit | State |
-|-----|-------|
-| 0 | Discharge |
-| 1 | Charge |
-| 2 | Float |
-| 3 | Full |
-| 4 | Standby |
-| 5 | Shutdown |
+- The former voltage calculation read byte 4 (current). Voltage is byte 1. Both cell and pack overvoltage **protections** now enter alarms. Ordinary overvoltage warnings remain warnings.
+- Historical `cw_active` and `cw_cells` interpreted `status_pos + 18/20` as a cell mask. Those positions are diagnostic bytes 6 and 7. A value of `04 00` means SOC alarm. Historical “cell 3” results from this pattern provide no evidence about the health of that cell. The LCD abbreviation CW remains unresolved.
+- The MQTT keys and discovery IDs remain stable. From this firmware onward `cw_cells` lists one-based cells with nonzero individual GB status and `cw_active` indicates a nonempty list. Existing `overvolt_cells` is the subset with status 02. `soc_alarm` is byte 6 bit 2. `alarm_info` contains all INFO hex, including undocumented bits. Alarm and warning summaries ending in `,...` are truncated for Home Assistant. Compare raw INFO for the full set.
+- The XML labels all GB inputs Protect but does not define a separate severity for each numeric code. The gateway treats cell 01 as low and 02 as high, and reports other nonzero cell and temperature codes by channel. The gateway interprets current 01/02 as discharge/charge overcurrent and pack voltage 01/02 as low/high. Those numeric meanings still need independent field confirmation. Do not infer a trip from a GB status alone. The extension separately identifies actual protection flags.
 
-### CW Flag (Cell Warning) - Empirically Discovered
+Passive Link evidence from two samples of checksum-valid replies paired to same-pack analog data within 1.5 s:
 
-**Location:** `status_pos + 18` and `status_pos + 20` (NOT ext_bit_start!)
+| Sample | Paired replies | Observation |
+|---|---:|---|
+| Low-SOC window | 97,772 | 11,349 with diagnostic bytes `04 00` at 12.63–20.50% SOC, no individual cell status or balancing in those replies |
+| Dec 6–14 archive | 338,969 | 19,517 balancing replies. All 76 replies containing cell code 02 had byte 1 = `01`, byte 4 = `00` and diagnostic bytes `00 00` |
 
-During testing, we observed that bytes at offset `status_pos + 18/20` correlate with "CW=Y" shown on the BMS display panel. This is different from the documented Balance1-16 flags.
+Run `python3 firmware/deye-site-v2/esphome/tests/test_bms073_vendor.py` from the repository root to compare the names, severities and bit positions with the XML. The [decoder tests](../firmware/deye-site-v2/esphome/tests/test_rs485_info_decode.cpp) preserve example Link frames and all five direct gateway replies from the first sweep after the update. Rare flags have XML and synthetic coverage only. No fault was induced.
 
-```python
-# CW flag detection (verified in pylon_rs485_monitor.py)
-if status_pos + 22 <= len(data_hex):
-    cw_byte1 = int(data_hex[status_pos+18:status_pos+20], 16)  # Cells 1-8
-    cw_byte2 = int(data_hex[status_pos+20:status_pos+22], 16)  # Cells 9-16
-    cw_active = (cw_byte1 != 0) or (cw_byte2 != 0)
-```
+#### Gateway freshness and identity (review branch, pre-deployment)
 
-**Observed behavior:**
-- CW=Y appears at ~3.501V (balancing threshold on Shoto BMS)
-- CW=N appears at ~3.500V (just below threshold)
-- This correlates with cells being "watched" for balancing, not necessarily active balancing
+For both poll types the gateway checks the 20/46 response envelope, address, success code, hex encoding, checksum, LENID length and nibble check, and the zero-based pack ID at INFO byte 1. The five captured direct 0x44 replies below demonstrate alarm identity. The analog 0x42 handler uses the same ID convention, tested with synthetic replies. Confirm it on all five packs at rollout. The response success code does not echo the original command. The handler also checks the expected layout.
 
-**Relationship to Balance flags:**
-- CW flag (status_pos+18): "Cell Warning" - cell is at/above balancing threshold
-- Balance flags (ext_bit_start+18): Active balancing FET state
-- A cell may have CW=Y but not be actively balancing yet
+For this installation, a usable 0x42 has 16 cells, six temperatures, positive total capacity and remaining capacity no higher than total. Zero remaining capacity is allowed. A decoded snapshot with an unusable cell, pack voltage or capacity invalidates the pack's analog data immediately. A timeout, bad checksum or misaddressed reply cannot renew freshness. Freshness refers to receiving a valid reply. It cannot prove the master has updated the measurements in its own cache.
+
+| Source | Last valid sample age allowed | Availability check |
+|---|---:|---:|
+| Each pack's analog data | 90 s | 10 s |
+| Each pack's alarms | 75 s | 10 s |
+| Each CAN family (351, 355, 359, 35C, 370 cells, 370 temperatures) | 30 s | 5 s |
+
+The pack thresholds allow for roughly 52 s per analog rotation and 32 s per alarm sweep. A missed analog turn can cause a brief availability gap. A single missed alarm sweep normally stays within the allowance. Each stack group requires all configured contributors. The two retained coverage counts track valid data sources, independent of MQTT queue progress. A missing pack cannot turn the stack alarm list into an all-clear. The ten-strike poll alarms and coverage counts stay visible as long as the gateway is online.
+
+HA discovery uses the device last will plus the source status for data entities. The old channel status topics remain available to other subscribers. On cold start and after expiry, the gateway queues a fresh group before announcing it online. Numeric snapshots bypass the normal heartbeat slots for this first send. Later heartbeats remain spread. Retained status changes retry on refusal and repeat at 30 s intervals on the service ticks. A successful enqueue still does not guarantee broker delivery. During a reboot, HA may see previous retained flags between MQTT birth and the first connected 3 s tick. The first tick refreshes the flags before starting discovery on the next tick.
+
+Before accepting the deployment, check both coverage counts reach five, all 18 group statuses are online, five raw alarm replies match their slots, and all poll alarms are off. Verify CAN limits, module count and summary, HA availability, queue refusals and uptime through at least one five-minute heartbeat. Keep induced failures on the host.
+
+#### Direct gateway verification
+
+On 2027-01-01 at 09:02:26 CET, the gateway running `2621bcd` published five complete `~200246009052` responses. The embedded pack IDs matched the requested slots 0–4. All five wire checksums and length fields verified independently. Each reply carried 16 cell statuses, six temperature statuses, extension count `0C` and the expected 41-byte INFO. The tail ended in `A1000004`. Bit 0 indicated the discharge MOSFET, balance masks were empty and mode was Float. Bits 5 and 7 of the MOSFET byte remain unidentified. All GB statuses and vendor warning/protection bits were clear. This verifies the layout at idle. A future low-SOC event can test the active SOC flag directly on this port.
+
+`deye_bms/rs485/batteryN/analog_frame` (0x42) and `deye_bms/rs485/batteryN/alarm_frame` (0x44) are non-retained MQTT diagnostics. N is the requested slot even if the embedded ID is wrong. The payload is a verdict, a space and hex-encoded UART bytes including the envelope, checksum and CR when present. Decode the second part with `bytes.fromhex()` once to recover the ASCII wire frame. Verdicts are `ok`, `envelope`, `layout`, `timeout` and `overflow`. A trailing `...` indicates clipping after 192 bytes. Empty timeouts have no bytes. The latest pending sample per pack is sent after normal telemetry and can be superseded under backpressure. Use the independent Pi Link recorder when complete chronology matters. The separate HA `alarm_info` entity holds only the last accepted INFO.
+
+Discovery can finish after the first non-retained values are sent. Allow a full five-minute heartbeat plus one 10-second publication interval for new HA entities to populate. The availability stamp alone does not establish alarm freshness.
+
+The deployment check covered nine complete sweeps (45/45 frames, 09:02:26–09:06:36 CET). Length, checksum, slot ID, decoded INFO and clear statuses agreed throughout. Five new HA entities initially showed unknown. By 09:06:59 all 34 checked states matched, including all 12 new entities. The gateway reported no CAN errors, zero refusals in 668 RS485 publish attempts and a 298 ms peak value pass. In the Pi recording from 09:00 to 09:03, 229 Link requests had 229 matching replies with no checksum errors. The bank was idle at 49% CAN SOC, with five modules and 250/500 A advertised limits.
+
 
 ---
 
@@ -460,7 +449,7 @@ The vendor tool requires a `bqadmin` password in its UI before allowing paramete
 
 ### Topology facts (verified against this repo's firmware)
 
-- `deye-bms-can` **actively polls** the stack master at Pylontech address 2 with the section-2 dialect: `rs485_make_cmd()` builds `~20 02 46 <cid2> E002 <pack-index>` frames; CID2 0x42 every 10 s and 0x44 every 30 s per pack (`pylontech_rs485.h`), with the master responding on behalf of the slaves. CAN is listen-only on the same comm port. **The ESP32 is on the master's to-inverter port, not the battery-battery bus** (user-confirmed wiring).
+- `deye-bms-can` **actively polls** the stack master at Pylontech address 2 with the section-2 dialect: `rs485_make_cmd()` builds `~20 02 46 <cid2> E002 <pack-index>` frames; CID2 0x42 rotates one pack at a time with a 10 s delay after each reply (~52 s per pack), and 0x44 sweeps all packs with a 30 s delay between sweeps (`pylontech_rs485.h`), with the master responding on behalf of the slaves. CAN is listen-only on the same comm port. **The ESP32 is on the master's to-inverter port, not the battery-battery bus** (user-confirmed wiring).
 - The battery-battery (Link) chain is a separate physical bus carrying the stack's own master↔slave traffic — plus this configuration dialect.
 
 ### Link-bus capture in normal stack operation (2026-10-31)

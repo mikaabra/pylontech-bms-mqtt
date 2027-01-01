@@ -59,9 +59,15 @@ def ha_sensor_config(object_id, name, state_topic,
 ```
 {STATE_PREFIX}/
 ├── status                 # "online" / "offline"
+├── fresh/                 # retained source availability
+│   └── 351, 355, 359, 35c, 370_cells, 370_temps
 ├── soc                    # 0-100
 ├── soh                    # 0-100
 ├── flags                  # "0x..."
+├── can/
+│   ├── charge_enabled, discharge_enabled
+│   ├── force_charge, force_charge_ii, request_full_charge
+│   └── alarm_summary, module_count, status_byte7, prot_*, warn_*
 ├── limit/
 │   ├── v_charge_max       # volts
 │   ├── v_low              # volts
@@ -81,6 +87,8 @@ def ha_sensor_config(object_id, name, state_topic,
 {MQTT_PREFIX}/
 ├── status                 # "online" / "offline"
 ├── stack/
+│   ├── analog_status, alarm_status  # online with full coverage and queued snapshots
+│   ├── analog_packs, alarm_packs    # retained count of fresh contributors
 │   ├── cell_min           # volts
 │   ├── cell_max           # volts
 │   ├── cell_delta_mv      # millivolts
@@ -96,6 +104,7 @@ def ha_sensor_config(object_id, name, state_topic,
 │   ├── overvolt_cells     # "B0C3,B1C7" format
 │   └── alarms             # comma-separated list
 ├── battery0/
+│   ├── analog_status, alarm_status  # separate per-pack freshness
 │   ├── cell_min           # volts
 │   ├── cell_max           # volts
 │   ├── cell_delta_mv      # millivolts
@@ -112,8 +121,11 @@ def ha_sensor_config(object_id, name, state_topic,
 │   ├── overvolt_count     # integer
 │   ├── overvolt_active    # 0/1
 │   ├── overvolt_cells     # "3,7" format
-│   ├── cw_active          # 0/1 (Cell Warning)
-│   ├── cw_cells           # "3,7" format
+│   ├── cw_active          # 0/1 (any nonzero cell status)
+│   ├── cw_cells           # one-based GB cell status list
+│   ├── soc_alarm          # extension byte 6 bit 2
+│   ├── alarm_info         # complete validated 0x44 INFO in hex
+│   ├── alarm_frame        # MQTT only, verdict and raw UART bytes as hex
 │   ├── charge_mosfet      # 0/1
 │   ├── discharge_mosfet   # 0/1
 │   ├── lmcharge_mosfet    # 0/1
@@ -130,15 +142,14 @@ def ha_sensor_config(object_id, name, state_topic,
 ## Error Handling
 
 ### CAN Bus
-- Stale data detection (30s timeout)
+- Each CAN group expires independently after 30 s without valid data.
 - Auto-reconnect on bus errors
 - Publishes "offline" status when no data
 
 ### RS485
-- Command timeout (300ms)
-- Checksum validation
-- Retry on serial errors
-- Graceful degradation (skip unresponsive batteries)
+- The v2 gateway waits up to 1.5 s per poll and retries on subsequent rotations.
+- Check the envelope, checksum, length and requested pack before decoding.
+- Analog data expires after 90 s and alarms after 75 s. Keep fresh peers visible and suppress partial stack readings. See [gateway freshness](PROTOCOL_REFERENCE.md#gateway-freshness-and-identity-review-branch-pre-deployment).
 
 ### MQTT
 - Auto-reconnect with exponential backoff (1-60s)

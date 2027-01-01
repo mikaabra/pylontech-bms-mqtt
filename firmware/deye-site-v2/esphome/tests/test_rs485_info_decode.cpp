@@ -8,8 +8,8 @@
 // "CID2=0x44 Alarm Data Response"), including the documented gotchas:
 // extra cells/temps beyond the 16/6 storage caps are skipped (tail fields
 // must still land at the right offset), a truncated analog frame must not
-// commit anything, alarm sections absent from a short frame read as their
-// defaults (documented residual behavior), and balancing bitmaps only
+// commit anything, short alarm frames must also fail atomically,
+// and balancing bitmaps only
 // count when the Balance On bit is set.
 //
 // Build & run (any host compiler, any platform):
@@ -135,7 +135,7 @@ static void test_analog_bad_hex() {
 
 // cells: #3 overvolt (0x02), #5 undervolt (0x01 - not an overvolt)
 // status: charge_overcurrent (0x02), module voltage 0x01 (pack_undervolt)
-// ext: Balance On (0x01), voltage_status 0x2B, CW bytes 05/80 (cells 1,3,16),
+// ext: Balance On (0x01), voltage_status 0x2B, SOC alarm and gyro failure,
 // mosfets 0x07 (all on), balancing bitmaps 55 (1,3,5,7) / AA (10,12,14,16),
 // final state byte 0x0B (Discharge,Charge,Full)
 
@@ -149,24 +149,21 @@ static void test_alarm_full() {
               "alarm full: balancing cells (per-bit interleave of the two bitmaps "
               "- original iteration order, preserved deliberately)");
     check(out.discharge_mosfet && out.charge_mosfet && out.lmcharge_mosfet, "alarm full: mosfets");
-    check_str(out.warnings, "cell_overvolt_alarm,cell_overvolt_protect,pack_overvolt_protect",
-              "alarm full: warnings (overvolt = warnings)");
-    check_str(out.alarms, "cell_undervolt_protect,charge_overcurrent,pack_undervolt",
-              "alarm full: alarms (uv protects + charge/module statuses)");
+    check_str(out.warnings, "cell_overvolt_alarm,soc_alarm,gyro_failure_alarm,cell_undervolt_5",
+              "alarm full: XML warnings and GB cell warning");
+    check_str(out.alarms, "cell_overvolt_protect,cell_undervolt_protect,pack_overvolt_protect,charge_overcurrent,pack_undervolt",
+              "alarm full: all protects and GB current/voltage statuses");
     check(out.cw_active, "alarm full: cw active");
-    check_str(out.cw_cells, "1,3,16", "alarm full: cw cells");
+    check_str(out.cw_cells, "3,5", "alarm full: cw cells");
     check_str(out.state, "Discharge,Charge,Full", "alarm full: state");
 }
 
 static void test_alarm_module_overvolt() {
-    // module-voltage status 0x02 raises pack_overvolt as an ALARM (the
-    // voltage-status byte treats overvolt as warnings - two different
-    // sources, see the decode comment)
     std::string data = std::string(ALARM_FULL);
     data.replace(50, 2, "02");  // module voltage byte: 0x01 -> 0x02
     BatteryData out;
     check(rs485_parse_alarm_info(data, out), "alarm module-overvolt: parse ok");
-    check_str(out.alarms, "cell_undervolt_protect,charge_overcurrent,pack_overvolt",
+    check_str(out.alarms, "cell_overvolt_protect,cell_undervolt_protect,pack_overvolt_protect,charge_overcurrent,pack_overvolt",
               "alarm module-overvolt: pack_overvolt is an alarm from the status byte");
     check_str(out.overvolt_cells, "3", "alarm module-overvolt: rest of decode unchanged");
 }
@@ -200,24 +197,107 @@ static void test_alarm_balance_gated() {
     check(out.balancing_count == 0, "alarm balance-gated: no balancing without Balance On");
     check_str(out.balancing_cells, "", "alarm balance-gated: cells empty");
     check(out.discharge_mosfet && out.charge_mosfet, "alarm balance-gated: mosfets still read");
-    check_str(out.cw_cells, "1,3,16", "alarm balance-gated: cw unaffected");
+    check_str(out.cw_cells, "3,5", "alarm balance-gated: cw unaffected");
 }
 
-static void test_alarm_truncated_sections_default() {
-    // cut at a byte boundary before the CW and balancing bytes: absent
-    // sections read as their defaults (documented alarm-path residual),
-    // parse still succeeds. When the alarm-truncation fix lands (#37), this
-    // test must flip to asserting a parse failure.
-    std::string data = std::string(ALARM_FULL).substr(0, 66);
+static void test_alarm_atomic() {
+    const std::string good = ALARM_FULL;
     BatteryData out;
-    check(rs485_parse_alarm_info(data, out), "alarm truncated: parse ok");
-    check(!out.cw_active, "alarm truncated: cw defaults off");
-    check_str(out.cw_cells, "", "alarm truncated: cw cells empty");
-    check(out.balancing_count == 0, "alarm truncated: balancing defaults 0");
-    check(!out.discharge_mosfet && !out.charge_mosfet, "alarm truncated: mosfets default off");
-    check_str(out.warnings, "cell_overvolt_alarm,cell_overvolt_protect,pack_overvolt_protect",
-              "alarm truncated: voltage status still decoded");
-    check_str(out.state, "Idle", "alarm truncated: state from last available byte (00)");
+    check(rs485_parse_alarm_info(good, out), "alarm seed");
+    auto reject = [&](std::string data) {
+        check(!rs485_parse_alarm_info(data, out), "bad alarm rejected");
+        check(out.soc_alarm && out.cw_cells == "3,5" && out.balancing_count == 8 &&
+              out.alarm_info == good && out.alarms.find("pack_undervolt") != std::string::npos,
+              "bad alarm preserves previous data");
+    };
+    for (size_t n = 0; n < good.size(); ++n) reject(good.substr(0, n));
+    for (size_t i = 0; i < good.size(); ++i) reject(std::string(good).replace(i, 1, "G"));
+    for (size_t pos : {4, 38, 52}) reject(std::string(good).replace(pos, 2, "FF"));
+    reject(good + "00");
+}
+
+static void test_observed_frames() {
+    // Passive Link captures. Its outer protocol differs from the gateway.
+    // Test the shared INFO layout and keep the original wire checksum.
+    auto info = [](const std::string& frame) {
+        check(rs485_verify_checksum(frame), "captured checksum");
+        return frame.substr(13, frame.size() - 18);
+    };
+    BatteryData out;
+    auto low = info("~8000D5009052000110000000000000000000000000000000000600000000000000000C000000000000040021000010EE0C\r");
+    check(rs485_parse_alarm_info(low, out), "low SOC capture");
+    check(out.soc_alarm && out.warnings == "soc_alarm" && out.alarms.empty() &&
+          !out.cw_active && out.cw_cells.empty() && out.alarm_info == low,
+          "SOC alarm never creates a cell 3 warning");
+    auto high = info("~8000D5009052000110000000000000000000000002000000000600000000000000000C0101000000000000E7000802EDEA\r");
+    check(rs485_parse_alarm_info(high, out), "high cell capture");
+    check(!out.soc_alarm && out.warnings == "cell_overvolt_alarm" && out.alarms.empty() &&
+          out.cw_cells == "12" && out.overvolt_cells == "12" && out.balancing_cells == "12",
+          "real cell 12 warning, balance and Ext[1] agree");
+    auto zero = info("~8000D500B07E0003100000000000000000000000000000000000000000000000000000000000000000060B340B2F0B2E0B300B4D0B4B0000000076EE047AA80100080103E8E45E\r");
+    out.voltage = 52;
+    check(rs485_parse_analog_info(zero, out).status == Rs485AnalogStatus::NoVoltage &&
+          out.voltage == 52, "post-reset zeros cannot replace telemetry");
+}
+
+// First complete gateway alarm sweep, 2027-01-01 09:02:26 CET.
+// Address 02 on the gateway's RS485 poll port. Each payload carries its own pack index.
+static void test_gateway_alarm_frames() {
+    const std::string replies[] = {
+        "~200246009052000010000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE12\r",
+        "~200246009052000110000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE11\r",
+        "~200246009052000210000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE10\r",
+        "~200246009052000310000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE0F\r",
+        "~200246009052000410000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE0E\r",
+    };
+    BatteryData out;
+    for (size_t pack = 0; pack < 5; ++pack) {
+        const auto& frame = replies[pack];
+        check(frame.size() == 100 && frame.starts_with("~200246009052") &&
+              rs485_validate_response(frame, 2, pack).empty(), "direct gateway frame");
+        auto info = frame.substr(13, frame.size() - 18);
+        check(info[3] == static_cast<char>('0' + pack) && rs485_parse_alarm_info(info, out) &&
+              out.alarm_info == info, "gateway identity and INFO round trip");
+        check(out.alarms.empty() && out.warnings.empty() && !out.cw_active &&
+              !out.soc_alarm && !out.balancing_count && out.state == "Float",
+              "gateway 16S/6T idle pack");
+        check(out.discharge_mosfet && !out.charge_mosfet && !out.lmcharge_mosfet,
+              "gateway 0xA1 MOSFET byte, high bits retained only in raw INFO");
+    }
+}
+
+static void test_alarm_bits() {
+    std::string data = std::string(ALARM_FULL).replace(6, 32, 32, '0')
+        .replace(48, 4, "0000").replace(54, 24, 24, '0');
+    BatteryData out;
+    for (int i = 0; i < 12 * 8; ++i) {
+        std::string sample = data;
+        char mask[3];
+        snprintf(mask, sizeof mask, "%02X", 1u << (i % 8));
+        sample.replace(54 + 2 * (i / 8), 2, mask);
+        check(rs485_parse_alarm_info(sample, out), "one-hot parse");
+        std::string warn, protect;
+        for (const auto& flag : BMS073_FLAGS)
+            if (flag.byte * 8 + flag.bit == i) (flag.protect ? protect : warn) = flag.name;
+        check(out.warnings == warn && out.alarms == protect && out.alarm_info == sample,
+              "isolated extension bit and severity");
+        check(out.soc_alarm == (i == 50) && !out.cw_active && out.balancing_count == 0,
+              "no phantom cells or SOC");
+        check(out.discharge_mosfet == (i == 64) && out.charge_mosfet == (i == 65) &&
+              out.lmcharge_mosfet == (i == 66), "MOSFET isolation");
+        if (i >= 72 && i < 88) {
+            sample.replace(54, 2, "01");
+            check(rs485_parse_alarm_info(sample, out) && out.balancing_count == 1 &&
+                  out.balancing_cells == std::to_string(i - 71), "gated balance index");
+        }
+    }
+    data.replace(40, 2, "02").replace(48, 2, "01").replace(62, 2, "01");
+    check(rs485_parse_alarm_info(data, out) && out.warnings == "charge_current_alarm,temperature_status_1" &&
+          out.alarms == "discharge_overcurrent", "Ext[4] is current, independent of GB fields");
+    data.replace(54, 24, 24, 'F');
+    check(rs485_parse_alarm_info(data, out) && out.alarms.size() <= 255 && out.warnings.size() <= 255 &&
+          out.alarms.ends_with(",...") && out.warnings.ends_with(",...") && out.alarm_info == data,
+          "bounded HA summaries retain full raw diagnostics");
 }
 
 static void test_alarm_bad_hex() {
@@ -243,7 +323,10 @@ int main() {
     test_alarm_module_overvolt();
     test_alarm_state_bits();
     test_alarm_balance_gated();
-    test_alarm_truncated_sections_default();
+    test_alarm_atomic();
+    test_observed_frames();
+    test_gateway_alarm_frames();
+    test_alarm_bits();
     test_alarm_bad_hex();
     if (failures == 0) {
         printf("all decoders passed\n");

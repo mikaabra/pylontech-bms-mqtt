@@ -3,6 +3,7 @@
 #include "mqtt_helpers.h"
 #include "hysteresis.h"
 #include "availability.h"
+#include "gateway_freshness.h"
 #include "breadcrumbs.h"
 #include "pylontech_protocol.h"
 
@@ -27,12 +28,11 @@ public:
 
         if (x.size() < 8) { error_count_++; return; }
 
-        last_can_rx_ = millis(); has_can_rx_ = true;
-        availability_.mark_online(esphome::mqtt::global_mqtt_client);
-
         float v_charge_max = can_le_u16(x[0], x[1]) / 10.0f;
-        float i_charge_lim = can_le_u16(x[2], x[3]) / 10.0f;
-        float i_dis_lim = can_le_u16(x[4], x[5]) / 10.0f;
+        // V1.2 specifies signed limits. This installation accepts only
+        // nonnegative magnitudes and uses Shoto's low-voltage extension.
+        float i_charge_lim = static_cast<int16_t>(can_le_u16(x[2], x[3])) / 10.0f;
+        float i_dis_lim = static_cast<int16_t>(can_le_u16(x[4], x[5])) / 10.0f;
         float v_low_lim = can_le_u16(x[6], x[7]) / 10.0f;
 
         if (v_charge_max >= 30.0f && v_charge_max <= 65.0f &&
@@ -40,13 +40,16 @@ public:
             i_charge_lim >= 0.0f && i_charge_lim <= 500.0f &&
             i_dis_lim >= 0.0f && i_dis_lim <= 500.0f) {
 
+            if (note_frame_(Limits)) { limits_dirty_ = true; }
             uint32_t now = millis();
             bool heartbeat = (now - hys_v_charge_max_.last_publish >= 60000);
+            // The input resolution is 0.1. Equality on consistently scaled
+            // values catches a one-step change even when subtraction rounds down.
             bool changed = hys_v_charge_max_.first ||
-                           (fabs(v_charge_max - hys_v_charge_max_.last_val) >= 0.1f) ||
-                           (fabs(v_low_lim - hys_v_low_.last_val) >= 0.1f) ||
-                           (fabs(i_charge_lim - hys_i_charge_.last_val) >= 0.1f) ||
-                           (fabs(i_dis_lim - hys_i_discharge_.last_val) >= 0.1f) ||
+                           v_charge_max != hys_v_charge_max_.last_val ||
+                           v_low_lim != hys_v_low_.last_val ||
+                           i_charge_lim != hys_i_charge_.last_val ||
+                           i_dis_lim != hys_i_discharge_.last_val ||
                            limits_dirty_;
 
             if (changed || heartbeat) {
@@ -74,11 +77,15 @@ public:
                     hys_i_discharge_.last_val = i_dis_lim;
                     hys_i_discharge_.last_publish = now;
                     hys_i_discharge_.first = false;
+                    fresh_[Limits].ready = true;
                     limits_dirty_ = false;
                 } else {
                     limits_dirty_ = true;
                 }
             }
+        } else {
+            // Discarded limits or SOC must be visible even on an otherwise live bus.
+            error_count_++;
         }
     }
 
@@ -89,13 +96,11 @@ public:
 
         if (x.size() < 4) { error_count_++; return; }
 
-        last_can_rx_ = millis(); has_can_rx_ = true;
-        availability_.mark_online(esphome::mqtt::global_mqtt_client);
-
         uint16_t soc = can_le_u16(x[0], x[1]);
         uint16_t soh = can_le_u16(x[2], x[3]);
 
         if (soc <= 100 && soh <= 100) {
+            if (note_frame_(Soc)) { hys_soc_.first = hys_soh_.first = true; }
             uint32_t now = millis();
             bool heartbeat = (now - last_soc_publish_ >= 60000);
             bool ok = true;
@@ -118,9 +123,13 @@ public:
                     hys_soh_.first = false;
                 }
             }
+            if (ok) fresh_[Soc].ready = true;
             if (heartbeat && ok) {
                 last_soc_publish_ = now;
             }
+        } else {
+            // Discarded limits or SOC must be visible even on an otherwise live bus.
+            error_count_++;
         }
     }
 
@@ -131,9 +140,7 @@ public:
 
         if (x.size() < 8) { error_count_++; return; }
 
-        last_can_rx_ = millis(); has_can_rx_ = true;
-        availability_.mark_online(esphome::mqtt::global_mqtt_client);
-        received_0x359_ = true;
+        if (note_frame_(Alarm)) { alarms_dirty_ = true; flags_published_ = false; }
 
         uint64_t flags = 0;
         for (int i = 7; i >= 0; i--) {
@@ -170,13 +177,14 @@ public:
         status_byte7_ = x[7];
 
         uint32_t now = millis();
-        bool changed = (flags != last_flags_value_);
+        bool changed = !flags_published_ || flags != last_flags_value_;
         bool heartbeat = (now - last_flags_publish_ >= 60000);
 
         if (changed || heartbeat) {
             char buf[32];
             snprintf(buf, sizeof(buf), "0x%016llX", flags);
             if (publish_topic("/flags", buf)) {
+                flags_published_ = true;
                 last_flags_value_ = flags;
                 last_flags_publish_ = now;
             }
@@ -188,26 +196,11 @@ public:
         BcScopeGuard bc_frame_guard_;
         frame_count_++;
 
-        if (x.size() < 8) { error_count_++; return; }
+        // Pylontech V1.2 table 5 uses byte 0. Shoto pads it to 8 bytes.
+        if (x.size() != 1 && x.size() != 2 && x.size() != 8) { error_count_++; return; }
 
-        last_can_rx_ = millis(); has_can_rx_ = true;
-        availability_.mark_online(esphome::mqtt::global_mqtt_client);
-        received_0x35C_ = true;
-
-        uint8_t flags = x[0];
-        bool charge_en = (flags & 0x80) != 0;
-        bool discharge_en = (flags & 0x40) != 0;
-        bool force_chg = (flags & 0x20) != 0;
-
-        bool changed = (charge_en != charge_enabled_) ||
-                       (discharge_en != discharge_enabled_) ||
-                       (force_chg != force_charge_request_);
-
-        if (changed) {
-            charge_enabled_ = charge_en;
-            discharge_enabled_ = discharge_en;
-            force_charge_request_ = force_chg;
-        }
+        if (note_frame_(Charge)) { charge_dirty_ = true; }
+        charge_flags_ = x[0] & 0xF8;
     }
 
     void handle_0x370(const std::vector<uint8_t>& x) {
@@ -216,9 +209,6 @@ public:
         frame_count_++;
 
         if (x.size() < 8) { error_count_++; return; }
-
-        last_can_rx_ = millis(); has_can_rx_ = true;
-        availability_.mark_online(esphome::mqtt::global_mqtt_client);
 
         // 0x370 temperatures are int16 0.1C, two's complement like the signed
         // 0x356 fields in the Pylontech V1.2 spec; decode signed so sub-zero
@@ -241,6 +231,7 @@ public:
         // -40..100C sanity gate matches the RS485 handler; readings outside it
         // indicates a broken sensor, not an extreme battery - filter silently
         if (tmin >= -40.0f && tmax <= 100.0f) {
+            if (note_frame_(Temperatures)) temps_dirty_ = true;
             bool temp_changed = hys_temp_min_.first ||
                                 (fabs(tmin - hys_temp_min_.last_val) >= 0.5f) ||
                                 (fabs(tmax - hys_temp_max_.last_val) >= 0.5f) ||
@@ -256,15 +247,14 @@ public:
                     hys_temp_max_.last_val = tmax;
                     hys_temp_max_.first = false;
                     last_temp_publish_ = now;
+                    fresh_[Temperatures].ready = true;
                     temps_dirty_ = false;
                 } else {
                     temps_dirty_ = true;
                 }
             }
         } else {
-            // an out-of-gate temperature freezes the pair silently - stale
-            // detection is frame-age based and never fires on a live bus -
-            // so the skip must surface in the diagnostic error counter
+            // Count individual rejects even before the temperature pair expires.
             error_count_++;
         }
 
@@ -279,6 +269,7 @@ public:
         // broken sensor read, not a balanced pack); the last committed
         // values stay until a clean frame arrives.
         if (v1_valid && v2_valid) {
+            if (note_frame_(Cells)) cells_dirty_ = true;
             vmin = (v1 < v2) ? v1 : v2;
             vmax = (v1 > v2) ? v1 : v2;
 
@@ -300,6 +291,7 @@ public:
                     hys_cell_v_max_.last_val = vmax;
                     hys_cell_v_max_.first = false;
                     last_cell_publish_ = now;
+                    fresh_[Cells].ready = true;
                     cells_dirty_ = false;
                 } else {
                     cells_dirty_ = true;
@@ -318,6 +310,15 @@ public:
         BcScopeGuard bc_stale_guard_;
         uint32_t now = millis();
 
+        expire_groups_(now);
+        for (size_t i = 0; i < GroupCount; ++i) {
+            fresh_[i].service(now, [&](const char* value) {
+                bool ok = esphome::mqtt::global_mqtt_client->publish(
+                    can_prefix_ + group_suffix_[i], std::string(value), 0, true);
+                can_pacer_.pace();
+                return ok;
+            });
+        }
         if (!has_can_rx_) {
             if (!availability_.stale) availability_.mark_stale(esphome::mqtt::global_mqtt_client);
             return;
@@ -327,8 +328,7 @@ public:
 
         if (elapsed > 30000 && !availability_.stale) {
             availability_.mark_stale(esphome::mqtt::global_mqtt_client);
-            received_0x359_ = false;
-            received_0x35C_ = false;
+            has_can_rx_ = false;
         }
 
         // the availability topic is maintained solely by the checked
@@ -346,20 +346,19 @@ public:
         // has no other retry path on the CAN channel
         availability_.heartbeat(esphome::mqtt::global_mqtt_client);
 
-        if (received_0x35C_) {
-            uint8_t charge_state = 0;
-            if (charge_enabled_) charge_state |= 0x01;
-            if (discharge_enabled_) charge_state |= 0x02;
-            if (force_charge_request_) charge_state |= 0x04;
-
-            if (charge_state != last_charge_state_ || (now - last_charge_publish_ >= 60000) ||
+        expire_groups_(now);
+        if (fresh_[Charge].seen) {
+            if (charge_flags_ != last_charge_state_ || (now - last_charge_publish_ >= 60000) ||
                 charge_dirty_) {
-                bool ok = publish_mqtt_bool("/can/charge_enabled", charge_enabled_);
-                ok = publish_mqtt_bool("/can/discharge_enabled", discharge_enabled_) && ok;
-                ok = publish_mqtt_bool("/can/force_charge", force_charge_request_) && ok;
+                bool ok = publish_mqtt_bool("/can/charge_enabled", charge_flags_ & 0x80);
+                ok = publish_mqtt_bool("/can/discharge_enabled", charge_flags_ & 0x40) && ok;
+                ok = publish_mqtt_bool("/can/force_charge", charge_flags_ & 0x20) && ok;
+                ok = publish_mqtt_bool("/can/force_charge_ii", charge_flags_ & 0x10) && ok;
+                ok = publish_mqtt_bool("/can/request_full_charge", charge_flags_ & 0x08) && ok;
                 if (ok) {
-                    last_charge_state_ = charge_state;
+                    last_charge_state_ = charge_flags_;
                     last_charge_publish_ = now;
+                    fresh_[Charge].ready = true;
                     charge_dirty_ = false;
                 } else {
                     charge_dirty_ = true;
@@ -383,7 +382,7 @@ public:
             }
         }
 
-        if (!received_0x359_) return;
+        if (!fresh_[Alarm].seen) return;
 
         uint32_t current_state = 0;
         if (prot_overvolt_) current_state |= (1 << 0);
@@ -435,7 +434,8 @@ public:
             if (ok) {
                 last_decoded_state_ = current_state;
                 last_decoded_publish_ = now;
-                alarms_dirty_ = false;
+                fresh_[Alarm].ready = flags_published_;
+                alarms_dirty_ = !flags_published_;
             } else {
                 // a partial group leaves the wire disagreeing with the
                 // committed state (an OFF that landed, an ON that did not):
@@ -449,10 +449,9 @@ public:
     // Once per connection: state resets only; publishing lives in the
     // resumable checked stream of publish_discovery().
     void on_mqtt_connect() {
+        for (auto& f : fresh_) { f.invalidate(); f.announced = false; }
         reset_value_hysteresis();
         last_diag_publish_ = 0;
-        received_0x359_ = false;
-        received_0x35C_ = false;
         restart_discovery();
     }
 
@@ -462,6 +461,7 @@ public:
     // value updates lost during the outage must be re-sent
     void on_short_reconnect() {
         availability_.on_connect(esphome::mqtt::global_mqtt_client);
+        for (auto& f : fresh_) { f.invalidate(); f.announced = false; }
         reset_value_hysteresis();
     }
 
@@ -483,16 +483,15 @@ public:
         char payload[768];
 
         const char* device_json = R"("device":{"identifiers":["deye_bms_can"],"name":"Deye BMS CAN","manufacturer":"Pylontech","model":"BMS CAN"})";
-        // both the client last-will topic (device death) and the channel
-        // availability topic (BMS data gone stale) gate HA availability
-        std::string avail_str = std::string(R"("availability":[{"topic":")") + device_status_topic_ +
-            R"(","payload_available":"online","payload_not_available":"offline"},{"topic":")" +
-            can_prefix_ + R"(/status","payload_available":"online","payload_not_available":"offline"}],"availability_mode":"all")";
+        const auto device_avail = gateway_availability(device_status_topic_);
+        auto group_avail = [&](Group group) {
+            return gateway_availability(device_status_topic_, can_prefix_ + group_suffix_[group]);
+        };
 
         snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_soc/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_sensor_payload(payload, sizeof(payload), "BMS SOC", (can_prefix_ + "/soc").c_str(), "deye_bms_can_soc", "%", "battery", "measurement", avail_str.c_str(), device_json)) {
+            if (build_ha_sensor_payload(payload, sizeof(payload), "BMS SOC", (can_prefix_ + "/soc").c_str(), "deye_bms_can_soc", "%", "battery", "measurement", group_avail(Soc).c_str(), device_json)) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -501,7 +500,7 @@ public:
         snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_soh/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_sensor_payload(payload, sizeof(payload), "BMS SOH", (can_prefix_ + "/soh").c_str(), "deye_bms_can_soh", "%", "battery", "measurement", avail_str.c_str(), device_json, "mdi:battery-heart-variant")) {
+            if (build_ha_sensor_payload(payload, sizeof(payload), "BMS SOH", (can_prefix_ + "/soh").c_str(), "deye_bms_can_soh", "%", "battery", "measurement", group_avail(Soc).c_str(), device_json, "mdi:battery-heart-variant")) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -521,7 +520,7 @@ public:
             snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_%s/config", limit_sensors[i][0]);
             ord++;
             if (ord > disc_pos_) {
-                if (build_ha_sensor_payload(payload, sizeof(payload), limit_sensors[i][1], st, uid, limit_sensors[i][2], limit_sensors[i][3], "measurement", avail_str.c_str(), device_json)) {
+                if (build_ha_sensor_payload(payload, sizeof(payload), limit_sensors[i][1], st, uid, limit_sensors[i][2], limit_sensors[i][3], "measurement", group_avail(Limits).c_str(), device_json)) {
                     if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                 }
                 disc_pos_ = ord;
@@ -543,7 +542,7 @@ public:
             snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_%s/config", ext_sensors[i][0]);
             ord++;
             if (ord > disc_pos_) {
-                if (build_ha_sensor_payload(payload, sizeof(payload), ext_sensors[i][1], st, uid, ext_sensors[i][2], ext_sensors[i][3], "measurement", avail_str.c_str(), device_json)) {
+                if (build_ha_sensor_payload(payload, sizeof(payload), ext_sensors[i][1], st, uid, ext_sensors[i][2], ext_sensors[i][3], "measurement", group_avail(i < 3 ? Cells : Temperatures).c_str(), device_json)) {
                     if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                 }
                 disc_pos_ = ord;
@@ -553,7 +552,7 @@ public:
         snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_flags/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_sensor_payload(payload, sizeof(payload), "BMS Flags Raw", (can_prefix_ + "/flags").c_str(), "deye_bms_can_flags", "", "", "", avail_str.c_str(), device_json, "mdi:flag", "diagnostic")) {
+            if (build_ha_sensor_payload(payload, sizeof(payload), "BMS Flags Raw", (can_prefix_ + "/flags").c_str(), "deye_bms_can_flags", "", "", "", group_avail(Alarm).c_str(), device_json, "mdi:flag", "diagnostic")) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -562,7 +561,7 @@ public:
         snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_free_heap/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_sensor_payload(payload, sizeof(payload), "ESP Free Heap", (can_prefix_ + "/diag/free_heap").c_str(), "deye_bms_can_free_heap", "bytes", "", "", avail_str.c_str(), device_json, "mdi:memory", "diagnostic")) {
+            if (build_ha_sensor_payload(payload, sizeof(payload), "ESP Free Heap", (can_prefix_ + "/diag/free_heap").c_str(), "deye_bms_can_free_heap", "bytes", "", "", device_avail.c_str(), device_json, "mdi:memory", "diagnostic")) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -571,7 +570,7 @@ public:
         snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_frame_count/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Frame Count", (can_prefix_ + "/diag/frame_count").c_str(), "deye_bms_can_frame_count", "", "", "", avail_str.c_str(), device_json, "mdi:counter", "diagnostic")) {
+            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Frame Count", (can_prefix_ + "/diag/frame_count").c_str(), "deye_bms_can_frame_count", "", "", "", device_avail.c_str(), device_json, "mdi:counter", "diagnostic")) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -580,7 +579,7 @@ public:
         snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_error_count/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Error Count", (can_prefix_ + "/diag/error_count").c_str(), "deye_bms_can_error_count", "", "", "", avail_str.c_str(), device_json, "mdi:alert-circle", "diagnostic")) {
+            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Error Count", (can_prefix_ + "/diag/error_count").c_str(), "deye_bms_can_error_count", "", "", "", device_avail.c_str(), device_json, "mdi:alert-circle", "diagnostic")) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -589,7 +588,7 @@ public:
         snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_module_count/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Module Count", (can_prefix_ + "/can/module_count").c_str(), "deye_bms_can_module_count", "", "", "", avail_str.c_str(), device_json, "mdi:battery-multiple")) {
+            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Module Count", (can_prefix_ + "/can/module_count").c_str(), "deye_bms_can_module_count", "", "", "", group_avail(Alarm).c_str(), device_json, "mdi:battery-multiple")) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -598,7 +597,7 @@ public:
         snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_status_byte7/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Status Byte 7", (can_prefix_ + "/can/status_byte7").c_str(), "deye_bms_can_status_byte7", "", "", "", avail_str.c_str(), device_json, "mdi:information-outline", "diagnostic")) {
+            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Status Byte 7", (can_prefix_ + "/can/status_byte7").c_str(), "deye_bms_can_status_byte7", "", "", "", group_avail(Alarm).c_str(), device_json, "mdi:information-outline", "diagnostic")) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -607,7 +606,7 @@ public:
         snprintf(topic, sizeof(topic), "homeassistant/sensor/deye_bms/can_alarm_summary/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Alarm Summary", (can_prefix_ + "/can/alarm_summary").c_str(), "deye_bms_can_alarm_summary", "", "", "", avail_str.c_str(), device_json, "mdi:alert")) {
+            if (build_ha_sensor_payload(payload, sizeof(payload), "CAN Alarm Summary", (can_prefix_ + "/can/alarm_summary").c_str(), "deye_bms_can_alarm_summary", "", "", "", group_avail(Alarm).c_str(), device_json, "mdi:alert")) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -616,9 +615,11 @@ public:
         const char* bin_names[][3] = {
             {"charge_enabled", "CAN Charge Enabled", "mdi:battery-charging"},
             {"discharge_enabled", "CAN Discharge Enabled", "mdi:battery-minus"},
-            {"force_charge", "CAN Force Charge Request", "mdi:battery-alert"},
+            {"force_charge", "CAN Force Charge Request I", "mdi:battery-alert"},
+            {"force_charge_ii", "CAN Force Charge Request II", "mdi:battery-alert"},
+            {"request_full_charge", "CAN Request Full Charge", "mdi:battery-charging"},
         };
-        for (int i = 0; i < 3; i++) {
+        for (size_t i = 0; i < sizeof(bin_names) / sizeof(*bin_names); i++) {
             char uid[64];
             snprintf(uid, sizeof(uid), "deye_bms_can_%s", bin_names[i][0]);
             char st[80];
@@ -626,7 +627,7 @@ public:
             snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/deye_bms/can_%s/config", bin_names[i][0]);
             ord++;
             if (ord > disc_pos_) {
-                if (build_ha_binary_sensor_payload(payload, sizeof(payload), bin_names[i][1], st, uid, "", bin_names[i][2], "1", "0", avail_str.c_str(), device_json)) {
+                if (build_ha_binary_sensor_payload(payload, sizeof(payload), bin_names[i][1], st, uid, "", bin_names[i][2], "1", "0", group_avail(Charge).c_str(), device_json)) {
                     if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                 }
                 disc_pos_ = ord;
@@ -650,7 +651,7 @@ public:
             snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/deye_bms/can_%s/config", prot_names[i][0]);
             ord++;
             if (ord > disc_pos_) {
-                if (build_ha_binary_sensor_payload(payload, sizeof(payload), prot_names[i][1], st, uid, "problem", prot_names[i][2], "1", "0", avail_str.c_str(), device_json)) {
+                if (build_ha_binary_sensor_payload(payload, sizeof(payload), prot_names[i][1], st, uid, "problem", prot_names[i][2], "1", "0", group_avail(Alarm).c_str(), device_json)) {
                     if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                 }
                 disc_pos_ = ord;
@@ -673,7 +674,7 @@ public:
             snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/deye_bms/can_%s/config", warn_names[i][0]);
             ord++;
             if (ord > disc_pos_) {
-                if (build_ha_binary_sensor_payload(payload, sizeof(payload), warn_names[i][1], st, uid, "", warn_names[i][2], "1", "0", avail_str.c_str(), device_json)) {
+                if (build_ha_binary_sensor_payload(payload, sizeof(payload), warn_names[i][1], st, uid, "", warn_names[i][2], "1", "0", group_avail(Alarm).c_str(), device_json)) {
                     if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
                 }
                 disc_pos_ = ord;
@@ -683,7 +684,7 @@ public:
         snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/deye_bms/can_warn_comms_fail/config");
         ord++;
         if (ord > disc_pos_) {
-            if (build_ha_binary_sensor_payload(payload, sizeof(payload), "CAN Warning Comms Fail", (can_prefix_ + "/can/warn_comms_fail").c_str(), "deye_bms_can_warn_comms_fail", "problem", "mdi:lan-disconnect", "1", "0", avail_str.c_str(), device_json)) {
+            if (build_ha_binary_sensor_payload(payload, sizeof(payload), "CAN Warning Comms Fail", (can_prefix_ + "/can/warn_comms_fail").c_str(), "deye_bms_can_warn_comms_fail", "problem", "mdi:lan-disconnect", "1", "0", group_avail(Alarm).c_str(), device_json)) {
                 if (!budget.take() || !esphome::mqtt::global_mqtt_client->publish(std::string(topic), std::string(payload), 0, true)) return false;
             }
             disc_pos_ = ord;
@@ -701,6 +702,23 @@ private:
     int num_batteries_;
     std::string device_status_topic_;
     AvailabilityTracker availability_;
+    enum Group { Limits, Soc, Alarm, Charge, Cells, Temperatures, GroupCount };
+    static constexpr const char* group_suffix_[GroupCount] = {
+        "/fresh/351", "/fresh/355", "/fresh/359", "/fresh/35c", "/fresh/370_cells", "/fresh/370_temps"
+    };
+    GatewayFreshness fresh_[GroupCount];
+
+    void expire_groups_(uint32_t now) {
+        for (auto& group : fresh_) group.expire(now, 30000);
+    }
+
+    bool note_frame_(Group group) {
+        last_can_rx_ = millis();
+        has_can_rx_ = true;
+        availability_.mark_online(esphome::mqtt::global_mqtt_client);
+        fresh_[group].expire(last_can_rx_, 30000);
+        return fresh_[group].sample(last_can_rx_);
+    }
     PublishPacer can_pacer_;
     int disc_pos_ = 0;
 
@@ -708,8 +726,6 @@ private:
     bool has_can_rx_ = false;
     int frame_count_ = 0;
     int error_count_ = 0;
-    bool received_0x359_ = false;
-    bool received_0x35C_ = false;
 
     HysteresisFloat hys_v_charge_max_;
     HysteresisFloat hys_v_low_;
@@ -720,12 +736,11 @@ private:
     HysteresisInt hys_soh_;
     uint32_t last_soc_publish_ = 0;
 
+    bool flags_published_ = false;
     uint64_t last_flags_value_ = 0;
     uint32_t last_flags_publish_ = 0;
 
-    bool charge_enabled_ = true;
-    bool discharge_enabled_ = true;
-    bool force_charge_request_ = false;
+    uint8_t charge_flags_ = 0;
     uint8_t last_charge_state_ = 0xFF;
     uint32_t last_charge_publish_ = 0;
 
@@ -772,7 +787,7 @@ private:
     bool cells_dirty_ = false;
     bool charge_dirty_ = false;
     bool diag_dirty_ = false;
-    bool alarms_dirty_ = false;
+    bool alarms_dirty_ = true;
 
     // Commit-on-acceptance (gateway feedback P2, ported from the RS485
     // handler's #53 contract): async pool semantics make false =
@@ -801,6 +816,7 @@ private:
         hys_cell_v_min_.reset();
         hys_cell_v_max_.reset();
 
+        flags_published_ = false;
         last_flags_value_ = 0;
         last_flags_publish_ = 0;
         last_soc_publish_ = 0;
@@ -815,7 +831,7 @@ private:
         cells_dirty_ = false;
         charge_dirty_ = false;
         diag_dirty_ = false;
-        alarms_dirty_ = false;
+        alarms_dirty_ = true;
     }
 
     bool publish_mqtt_bool(const char* suffix, bool value) {
@@ -847,9 +863,10 @@ private:
         if (warn_high_discharge_current_) { if (!alarms.empty()) alarms += ","; alarms += "W:HDI"; }
         if (warn_high_charge_current_) { if (!alarms.empty()) alarms += ","; alarms += "W:HCI"; }
         if (warn_comms_fail_) { if (!alarms.empty()) alarms += ","; alarms += "W:COMM"; }
-        if (module_count_ > 0 && module_count_ < num_batteries_) {
-            char buf[16];
-            snprintf(buf, sizeof(buf), " [%d/%d mods]", module_count_, num_batteries_);
+        if (module_count_ != num_batteries_) {
+            char buf[32];
+            if (!alarms.empty()) alarms += " ";
+            snprintf(buf, sizeof(buf), "[%d/%d mods]", module_count_, num_batteries_);
             alarms += buf;
         }
         return alarms.empty() ? "OK" : alarms;

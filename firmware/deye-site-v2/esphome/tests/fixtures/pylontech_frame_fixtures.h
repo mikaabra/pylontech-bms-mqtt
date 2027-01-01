@@ -21,8 +21,7 @@ static const char* ANALOG_FULL =
     "4E20"
     "0064";
 
-// alarms: cell_undervolt_protect,charge_overcurrent,pack_undervolt
-// warnings: cell_overvolt_alarm,cell_overvolt_protect,pack_overvolt_protect
+// Mixed GB statuses, vendor Warn and Protect flags, balance and mode.
 static const char* ALARM_FULL =
     "0001"
     "10"
@@ -34,14 +33,6 @@ static const char* ALARM_FULL =
     "00000000"
     "02"
     "01"
-    "00"
-    "01"
-    "000000"
-    "2B"
-    "00"
-    "05"
-    "80"
-    "07"
-    "55"
-    "AA"
-    "0B";
+    "0C"
+    "01" "2B" "00" "00" "00" "00" "04" "80"
+    "07" "55" "AA" "0B";
