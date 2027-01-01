@@ -958,6 +958,21 @@ The Link listener tracks the four slaves on the battery-to-battery bus. The gate
 - Three missed polls still latch a pack mute. If the master stops polling an individual pack, its responding flag expires after 15 seconds without inventing a mute. Active rotation in the sampled December captures showed gaps up to 6.29 seconds per pack.
 - More than two seconds without a valid poll after cadence has started trips the slot watchdog. All responding flags clear and old requests and gap predictions are discarded. A new valid request clears the watchdog. Each pack must still answer separately.
 
+### Link sniffer deployment 2027-01-01
+
+ESPHome 2026.9.1, PR #116 firmware `c19f2ed`, built 09:50:42 CET, encrypted OTA at 09:56 CET. The native API confirmed the timestamp, config hash `0xf994e79c`, removal of the variant probe and Link Operate Enable off. No read, write or telecontrol operation was issued. The new image also includes the earlier foreign-probe abort safeguard.
+
+- OTA image SHA-256 `0283913bd73cd62cc2d5608061ae9c799de6ad469f2c2f6ad377f57ecd70a62c`.
+- Previous image from the original flash staging directory, build 2026-11-12 20:29:20 CET, config hash `0xf08c2344`, SHA-256 `3561f873d4a97fe21875a88f617a48aaa03618da01cb09d227e3d411a5ac6b31`. The staged ESP32-S3 application passed image validation and matched the live build metadata before OTA. Rollback was prepared and never invoked.
+
+**Independent Link capture.** On January 1 from 08:46:30 to 08:56:30 UTC, all 769 polls had matching replies. During 08:56:30–08:56:52 UTC, 29 of 30 matched. The pack 04 analog poll at 08:56:44.494 had a 122-byte reply fragment starting at 08:56:44.526 and ending in `0xF0` without a terminator. The next poll at 08:56:45.757 succeeded. The timing coincides with the reboot. A transceiver glitch is plausible, but the capture alone cannot localize the damage. Monitor future restarts with a separate receiver. Offline replay with 10 ms ticks reported the partial frame and no watchdog trip. The rebooting device cannot witness its own outage.
+
+From 08:56:52 to 09:06:52 UTC all 771 polls matched, with 193/193/192/193 replies from packs 01–04 respectively. One poll interval reached 1.889 s at 09:06:41 UTC. The sniffer independently reported 1.771 s of idle time. Both are below the 2 s watchdog threshold. At 603 s uptime the firmware reported 1,554 frames, zero checksum errors, zero anomalies and all four packs responding. The gateway continued reporting five modules and no CAN alarm.
+
+MQTT went offline for about seven seconds. ESPHome reported 505 dropped outbound queue attempts during startup. This counter measures failed enqueue attempts and does not identify which messages were lost. It did not repeat during the ten-minute check. All four response ages were numeric after the first full refresh. Last Anomaly, Anomaly Dump and previously read configuration values can remain retained across reboot. Check the current boot counters and uptime before dating an event.
+
+**Capture timing.** The Pi listener formats whole seconds and fractional seconds with separate clock reads. In a saved 08:40–08:58 UTC sample, 56 of 15,532 chunk timestamps fell one second behind the elapsed-time reference. Use the second column for intervals within one uninterrupted run after checking for clock adjustments. It is derived from system time and restarts with the process. Reassemble bytes in file order and flag embedded frame starts and missing terminators before checking complete frames.
+
 ### Online Resources
 - [Pylontech CAN V1.2 vs V1.3](https://www.setfirelabs.com/energy-monitoring/pylontech-battery-can-comms-v1-2-vs-v1-3)
 - [EPever B-Series Modbus Specification](https://www.developpez.net/forums/attachments/p196506d1451307310/systemes/autres-systemes/automation/probleme-com-modbus-pl7-pro/controllerprotocolv2.3.pdf/)

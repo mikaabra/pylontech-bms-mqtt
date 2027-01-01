@@ -10,7 +10,9 @@ ESPHome firmware for solar battery monitoring on ESP32-S3 hardware:
 
 All data published to MQTT with Home Assistant auto-discovery.
 
-## Active Deployments (verified 2026-11-03)
+## Active Deployments
+
+**Link sniffer update, 2027-01-01.** The November entries below are historical. The running image is PR #116 firmware `c19f2ed`, built 09:50:42 CET with ESPHome 2026.9.1, config hash `0xf994e79c`. Encrypted OTA completed at 09:56 CET. The variant probe is retired. Leave Link Operate Enable off. Use the sniffer's own secrets in an isolated build directory. [Rollout, rollback image and independent capture](docs/PROTOCOL_REFERENCE.md#link-sniffer-deployment-2027-01-01).
 
 | Device | Firmware | Status |
 |--------|----------|--------|
