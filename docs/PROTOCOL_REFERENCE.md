@@ -304,7 +304,18 @@ Passive Link evidence from two samples of checksum-valid replies paired to same-
 | Low-SOC window | 97,772 | 11,349 with diagnostic bytes `04 00` at 12.63–20.50% SOC, no individual cell status or balancing in those replies |
 | Dec 6–14 archive | 338,969 | 19,517 balancing replies. All 76 replies containing cell code 02 had byte 1 = `01`, byte 4 = `00` and diagnostic bytes `00 00` |
 
-Run `python3 firmware/deye-site-v2/esphome/tests/test_bms073_vendor.py` from the repository root to compare the names, severities and bit positions with the XML. The [decoder tests](../firmware/deye-site-v2/esphome/tests/test_rs485_info_decode.cpp) preserve example Link frames and verify their checksums. Link uses a different envelope from the gateway poll port. Before rollout, confirm the gateway's own `20/46` replies have the same INFO layout for all five packs. Check that `alarm_poll_alarm` stays clear and compare `alarm_info` with SOC, GB statuses and balancing in normal operation. Rare flags have XML and synthetic coverage only. No fault was induced.
+Run `python3 firmware/deye-site-v2/esphome/tests/test_bms073_vendor.py` from the repository root to compare the names, severities and bit positions with the XML. The [decoder tests](../firmware/deye-site-v2/esphome/tests/test_rs485_info_decode.cpp) preserve example Link frames and all five direct gateway replies from the first sweep after the update. Rare flags have XML and synthetic coverage only. No fault was induced.
+
+#### Direct gateway verification
+
+On 2027-01-01 at 09:02:26 CET, the gateway running `2621bcd` published five complete `~200246009052` responses. The embedded pack IDs matched the requested slots 0–4. All five wire checksums and length fields verified independently. Each reply carried 16 cell statuses, six temperature statuses, extension count `0C` and the expected 41-byte INFO. The tail ended in `A1000004`. Bit 0 indicated the discharge MOSFET, balance masks were empty and mode was Float. Bits 5 and 7 of the MOSFET byte remain unidentified. All GB statuses and vendor warning/protection bits were clear. This verifies the layout at idle. A future low-SOC event can test the active SOC flag directly on this port.
+
+`deye_bms/rs485/batteryN/alarm_frame` is a non-retained MQTT diagnostic. The payload is a verdict, a space and hex-encoded UART bytes including the envelope, checksum and CR when present. Decode the second part with `bytes.fromhex()` once to recover the ASCII wire frame. Verdicts are `ok`, `envelope`, `layout`, `timeout` and `overflow`. A trailing `...` indicates clipping after 192 bytes. Empty timeouts have no bytes. The latest pending sample per pack is sent after normal telemetry and can be superseded under backpressure. Use the independent Pi Link recorder when complete chronology matters. The separate HA `alarm_info` entity holds only the last accepted INFO.
+
+Discovery can finish after the first non-retained values are sent. Allow a full five-minute heartbeat plus one 10-second publication interval for new HA entities to populate. The availability stamp alone does not establish alarm freshness.
+
+The deployment check covered nine complete sweeps (45/45 frames, 09:02:26–09:06:36 CET). Length, checksum, slot ID, decoded INFO and clear statuses agreed throughout. Five new HA entities initially showed unknown. By 09:06:59 all 34 checked states matched, including all 12 new entities. The gateway reported no CAN errors, zero refusals in 668 RS485 publish attempts and a 298 ms peak value pass. In the Pi recording from 09:00 to 09:03, 229 Link requests had 229 matching replies with no checksum errors. The bank was idle at 49% CAN SOC, with five modules and 250/500 A advertised limits.
+
 
 ---
 

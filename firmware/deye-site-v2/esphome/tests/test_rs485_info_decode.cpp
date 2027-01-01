@@ -240,6 +240,32 @@ static void test_observed_frames() {
           out.voltage == 52, "post-reset zeros cannot replace telemetry");
 }
 
+// First complete gateway alarm sweep, 2027-01-01 09:02:26 CET.
+// Address 02 on the gateway's RS485 poll port. Each payload carries its own pack index.
+static void test_gateway_alarm_frames() {
+    const std::string replies[] = {
+        "~200246009052000010000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE12\r",
+        "~200246009052000110000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE11\r",
+        "~200246009052000210000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE10\r",
+        "~200246009052000310000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE0F\r",
+        "~200246009052000410000000000000000000000000000000000600000000000000000C0000000000000000A1000004EE0E\r",
+    };
+    BatteryData out;
+    for (size_t pack = 0; pack < 5; ++pack) {
+        const auto& frame = replies[pack];
+        check(frame.size() == 100 && frame.starts_with("~200246009052") &&
+              rs485_validate_response(frame, 2).empty(), "direct gateway frame");
+        auto info = frame.substr(13, frame.size() - 18);
+        check(info[3] == static_cast<char>('0' + pack) && rs485_parse_alarm_info(info, out) &&
+              out.alarm_info == info, "gateway identity and INFO round trip");
+        check(out.alarms.empty() && out.warnings.empty() && !out.cw_active &&
+              !out.soc_alarm && !out.balancing_count && out.state == "Float",
+              "gateway 16S/6T idle pack");
+        check(out.discharge_mosfet && !out.charge_mosfet && !out.lmcharge_mosfet,
+              "gateway 0xA1 MOSFET byte, high bits retained only in raw INFO");
+    }
+}
+
 static void test_alarm_bits() {
     std::string data = std::string(ALARM_FULL).replace(6, 32, 32, '0')
         .replace(48, 4, "0000").replace(54, 24, 24, '0');
@@ -299,6 +325,7 @@ int main() {
     test_alarm_balance_gated();
     test_alarm_atomic();
     test_observed_frames();
+    test_gateway_alarm_frames();
     test_alarm_bits();
     test_alarm_bad_hex();
     if (failures == 0) {

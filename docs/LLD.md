@@ -120,6 +120,7 @@ def ha_sensor_config(object_id, name, state_topic,
 │   ├── cw_cells           # one-based GB cell status list
 │   ├── soc_alarm          # extension byte 6 bit 2
 │   ├── alarm_info         # complete validated 0x44 INFO in hex
+│   ├── alarm_frame        # MQTT only, verdict and raw UART bytes as hex
 │   ├── charge_mosfet      # 0/1
 │   ├── discharge_mosfet   # 0/1
 │   ├── lmcharge_mosfet    # 0/1
