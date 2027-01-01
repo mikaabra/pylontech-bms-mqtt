@@ -1,0 +1,19 @@
+[Unit]
+Description=Battery telemetry and independent Link capture health
+After=network-online.target sniff-capture.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=@USER@
+LoadCredential=broker.json:/etc/bms-recorder/broker.json
+ExecStart=/usr/bin/python3 -B /opt/bms-recorder/recorder.py monitor @HOME@/bms-health.log @DEVICE@
+Restart=always
+RestartSec=5
+WatchdogSec=30
+WatchdogSignal=SIGTERM
+NoNewPrivileges=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+@HOME@/sniff-capture.txt {
+    su @USER@ @GROUP@
+    size 512M
+    rotate 6
+    create 0640 @USER@ @GROUP@
+    compress
+    delaycompress
+    missingok
+    notifempty
+}
+@HOME@/bms-health.log {
+    su @USER@ @GROUP@
+    size 32M
+    rotate 8
+    create 0640 @USER@ @GROUP@
+    compress
+    delaycompress
+    missingok
+    notifempty
+}
